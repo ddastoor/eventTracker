@@ -1,7 +1,16 @@
 package io.github.ddastoor.eventtracker.ui
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -39,10 +48,12 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,11 +65,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.ddastoor.eventtracker.BuildConfig
 import io.github.ddastoor.eventtracker.data.EventType
 import io.github.ddastoor.eventtracker.data.SyncStatus
+import io.github.ddastoor.eventtracker.data.nowEpochSeconds
+import io.github.ddastoor.eventtracker.integrations.DeepLinkParser
+import io.github.ddastoor.eventtracker.integrations.ShareHelper
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 enum class Tab(val label: String, val title: String, val icon: ImageVector) {
@@ -69,18 +86,39 @@ enum class Tab(val label: String, val title: String, val icon: ImageVector) {
 }
 
 @Composable
-fun AppRoot(vm: AppViewModel = viewModel()) {
+fun AppRoot(
+    vm: AppViewModel = viewModel(),
+    incomingIntents: StateFlow<Intent?> = remember { MutableStateFlow(null) },
+    onIntentConsumed: () -> Unit = {},
+) {
     val account by vm.account.collectAsStateWithLifecycle()
-    if (account == null) SignInScreen(vm) else MainScreen(vm, account!!)
+    if (account == null) {
+        SignInScreen(vm)
+    } else {
+        MainScreen(
+            vm = vm,
+            account = account!!,
+            incomingIntents = incomingIntents,
+            onIntentConsumed = onIntentConsumed,
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MainScreen(vm: AppViewModel, account: String) {
+fun MainScreen(
+    vm: AppViewModel,
+    account: String,
+    incomingIntents: StateFlow<Intent?> = remember { MutableStateFlow(null) },
+    onIntentConsumed: () -> Unit = {},
+) {
     val snapshot by vm.snapshot.collectAsStateWithLifecycle()
     val status by vm.status.collectAsStateWithLifecycle()
     val pendingOps by vm.pendingOps.collectAsStateWithLifecycle()
     val pendingIds by vm.pendingIds.collectAsStateWithLifecycle()
+    val dueByTypeId by vm.dueByTypeId.collectAsStateWithLifecycle()
+    val remindersEnabled by vm.remindersEnabled.collectAsStateWithLifecycle()
+    val incomingIntent by incomingIntents.collectAsStateWithLifecycle()
 
     var tab by rememberSaveable { mutableStateOf(Tab.Home) }
     var selectedEventId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -95,6 +133,66 @@ fun MainScreen(vm: AppViewModel, account: String) {
 
     fun newType() {
         typeDraft = EventType(id = "", name = "", color = EventType.DEFAULT_COLORS[snapshot.types.size % EventType.DEFAULT_COLORS.size])
+    }
+
+    LaunchedEffect(incomingIntent, snapshot.types.isNotEmpty(), status.running) {
+        val intent = incomingIntent ?: return@LaunchedEffect
+        val share = ShareHelper.parse(intent)
+        if (share != null) {
+            val imported = share.streamUri?.let { uri ->
+                runCatching { vm.importAttachment(uri) }
+                    .onFailure {
+                        scope.launch {
+                            snackbar.currentSnackbarData?.dismiss()
+                            snackbar.showSnackbar(it.message ?: "Could not import shared file")
+                        }
+                    }
+                    .getOrNull()
+            }
+            val note = ShareHelper.buildInitialNote(share)
+            eventDraft = EventDraft(
+                id = null,
+                typeId = share.shortcutTypeId,
+                timestamp = nowEpochSeconds(),
+                note = note,
+                attachment = imported,
+            )
+            onIntentConsumed()
+            return@LaunchedEffect
+        }
+
+        val action = DeepLinkParser.parse(intent.data)
+        if (action == null) {
+            onIntentConsumed()
+            return@LaunchedEffect
+        }
+
+        val type = DeepLinkParser.resolveType(snapshot.types, action.typeQuery)
+        if (type != null) {
+            onIntentConsumed()
+            if (!action.openEditor) {
+                val event = vm.quickAdd(type, action.note)
+                scope.launch {
+                    snackbar.currentSnackbarData?.dismiss()
+                    val r = snackbar.showSnackbar(
+                        "Logged ${type.name} at ${Fmt.time(event.timestamp)}",
+                        actionLabel = "Undo",
+                        duration = SnackbarDuration.Short,
+                    )
+                    if (r == SnackbarResult.ActionPerformed) vm.deleteEvent(event.id)
+                }
+            } else {
+                eventDraft = EventDraft.new(type.id).copy(
+                    note = action.note.ifBlank { type.noteTemplate },
+                )
+            }
+        } else if (snapshot.types.isNotEmpty() || !status.running) {
+            onIntentConsumed()
+            scope.launch {
+                snackbar.currentSnackbarData?.dismiss()
+                snackbar.showSnackbar("Event type not found: ${action.typeQuery}")
+            }
+        }
     }
 
     Scaffold(
@@ -165,6 +263,7 @@ fun MainScreen(vm: AppViewModel, account: String) {
                     onOpenEvent = { selectedEventId = it; tab = Tab.Events },
                     onCreateType = { newType() },
                     onManageTypes = { tab = Tab.Types },
+                    dueByTypeId = dueByTypeId,
                 )
                 Tab.Events -> EventsScreen(
                     vm = vm,
@@ -187,6 +286,7 @@ fun MainScreen(vm: AppViewModel, account: String) {
                     onEdit = { typeDraft = it },
                     onTogglePreset = { vm.saveType(it.copy(isPreset = !it.isPreset)) },
                     onCreate = { newType() },
+                    dueByTypeId = dueByTypeId,
                 )
             }
         }
@@ -207,6 +307,7 @@ fun MainScreen(vm: AppViewModel, account: String) {
                 vm.deleteEvent(id)
                 eventDraft = null
             },
+            allEvents = snapshot.events,
         )
     }
 
@@ -218,6 +319,7 @@ fun MainScreen(vm: AppViewModel, account: String) {
             onDismiss = { typeDraft = null },
             onSave = { vm.saveType(it); typeDraft = null },
             onDelete = { vm.deleteType(it); typeDraft = null },
+            dueStatus = dueByTypeId[draft.id],
         )
     }
 
@@ -227,6 +329,7 @@ fun MainScreen(vm: AppViewModel, account: String) {
             account = account,
             status = status,
             pendingCount = pendingOps.size,
+            remindersEnabled = remindersEnabled,
             onDismiss = { showSettings = false },
         )
     }
@@ -277,17 +380,28 @@ private fun SyncBanner(status: SyncStatus, authError: String?, onReconnect: () -
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SettingsDialog(
     vm: AppViewModel,
     account: String,
     status: SyncStatus,
     pendingCount: Int,
+    remindersEnabled: Boolean,
     onDismiss: () -> Unit,
 ) {
     val ctx = LocalContext.current
     var confirmSignOut by remember { mutableStateOf(false) }
     var confirmDiscard by remember { mutableStateOf(false) }
+    val requestNotificationPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            vm.setRemindersEnabled(true)
+        } else {
+            Toast.makeText(ctx, "Notification permission is required for reminders", Toast.LENGTH_SHORT).show()
+        }
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Settings") },
@@ -306,7 +420,10 @@ private fun SettingsDialog(
                     },
                     style = MaterialTheme.typography.bodyMedium,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     OutlinedButton(onClick = { vm.sync() }) { Text("Sync now") }
                     vm.spreadsheetUrl?.let { url ->
                         OutlinedButton(onClick = { ctx.openUrl(url) }) { Text("Open Sheet") }
@@ -314,6 +431,40 @@ private fun SettingsDialog(
                 }
                 if (pendingCount > 0) {
                     TextButton(onClick = { confirmDiscard = true }) { Text("Discard unsynced changes…") }
+                }
+                HorizontalDivider()
+                Text("Reminders", style = MaterialTheme.typography.labelMedium)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Due & overdue reminders", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            "Daily notification when tracked events are due or overdue",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = remindersEnabled,
+                        onCheckedChange = { checked ->
+                            if (checked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                val granted = ContextCompat.checkSelfPermission(
+                                    ctx,
+                                    Manifest.permission.POST_NOTIFICATIONS,
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (granted) {
+                                    vm.setRemindersEnabled(true)
+                                } else {
+                                    requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                }
+                            } else {
+                                vm.setRemindersEnabled(checked)
+                            }
+                        },
+                    )
                 }
                 HorizontalDivider()
                 Text("App", style = MaterialTheme.typography.labelMedium)

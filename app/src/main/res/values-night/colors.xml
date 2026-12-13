@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="widget_bg">#FF191C20</color>
+    <color name="widget_border">#FF44474E</color>
+    <color name="widget_tile_bg">#FF282A2F</color>
+    <color name="widget_tile_border">#FF33353A</color>
+    <color name="widget_accent_container">#FF00468B</color>
+    <color name="widget_on_accent_container">#FFD6E3FF</color>
+    <color name="widget_text_primary">#FFE2E2E9</color>
+    <color name="widget_text_secondary">#FFC4C6D0</color>
+    <color name="widget_due_bg">#FF4D3200</color>
+    <color name="widget_due_text">#FFFFDDB0</color>
+    <color name="widget_overdue_bg">#FF690005</color>
+    <color name="widget_overdue_text">#FFFFDAD6</color>
+</resources>

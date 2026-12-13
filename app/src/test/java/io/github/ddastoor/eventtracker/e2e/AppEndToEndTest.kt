@@ -1,0 +1,493 @@
+package io.github.ddastoor.eventtracker.e2e
+
+import android.Manifest
+import android.appwidget.AppWidgetManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isToggleable
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
+import androidx.core.content.pm.ShortcutManagerCompat
+import io.github.ddastoor.eventtracker.AppContainer
+import io.github.ddastoor.eventtracker.EventTrackerApp
+import io.github.ddastoor.eventtracker.R
+import io.github.ddastoor.eventtracker.data.Attachment
+import io.github.ddastoor.eventtracker.data.Event
+import io.github.ddastoor.eventtracker.data.EventType
+import io.github.ddastoor.eventtracker.data.FakeGoogle
+import io.github.ddastoor.eventtracker.data.GoogleApi
+import io.github.ddastoor.eventtracker.data.Op
+import io.github.ddastoor.eventtracker.data.SheetSchema
+import io.github.ddastoor.eventtracker.data.SheetsBackend
+import io.github.ddastoor.eventtracker.data.nowEpochSeconds
+import io.github.ddastoor.eventtracker.integrations.QuickLogSheet
+import io.github.ddastoor.eventtracker.integrations.ShortcutsManager
+import io.github.ddastoor.eventtracker.reminders.LogEventActionReceiver
+import io.github.ddastoor.eventtracker.ui.AppRoot
+import io.github.ddastoor.eventtracker.ui.AppViewModel
+import io.github.ddastoor.eventtracker.ui.EventTrackerTheme
+import io.github.ddastoor.eventtracker.widgets.QuickLogWidgetProvider
+import io.github.ddastoor.eventtracker.widgets.StatusWidgetProvider
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows
+import org.robolectric.annotation.Config
+import kotlin.math.abs
+
+class E2eTestApp : EventTrackerApp() {
+    lateinit var google: FakeGoogle
+        private set
+    lateinit var sheetsBackend: SheetsBackend
+        private set
+
+    override fun createContainer(): AppContainer {
+        getSharedPreferences("eventtracker", Context.MODE_PRIVATE)
+            .edit()
+            .putString("account", "e2e@gmail.com")
+            .commit()
+        val c = AppContainer(this, connectToGoogle = false)
+        google = FakeGoogle()
+        sheetsBackend = SheetsBackend(google)
+        c.repository.backend = sheetsBackend
+        return c
+    }
+
+    fun mainSpreadsheetId(): String =
+        google.files.values.single { it.props[GoogleApi.APP_KEY] == "data" }.id
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], qualifiers = "w411dp-h915dp-xxhdpi", application = E2eTestApp::class)
+class AppEndToEndTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    private lateinit var app: E2eTestApp
+    private lateinit var vm: AppViewModel
+    private lateinit var incomingIntents: MutableStateFlow<Intent?>
+
+    private val day = 86_400L
+
+    @Before
+    fun setUp() {
+        app = RuntimeEnvironment.getApplication() as E2eTestApp
+        incomingIntents = MutableStateFlow(null)
+    }
+
+    private fun seedAndSync(types: List<EventType>, events: List<Event> = emptyList()) {
+        runBlocking {
+            types.forEach { app.container.repository.submit(Op.UpsertType(it)) }
+            events.forEach { app.container.repository.submit(Op.UpsertEvent(it)) }
+            app.container.repository.syncNow()
+        }
+        awaitCondition {
+            val snap = app.container.repository.snapshot.value
+            snap.types.size == types.size && snap.events.size == events.size
+        }
+    }
+
+    private fun launchAppRoot() {
+        vm = AppViewModel(app)
+        compose.setContent {
+            EventTrackerTheme {
+                AppRoot(
+                    vm = vm,
+                    incomingIntents = incomingIntents,
+                    onIntentConsumed = { incomingIntents.value = null },
+                )
+            }
+        }
+        compose.waitForIdle()
+    }
+
+    private fun awaitCondition(timeoutMs: Long = 5_000, predicate: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (predicate()) return
+            Thread.sleep(15)
+        }
+        assertTrue("Condition timed out after ${timeoutMs}ms", predicate())
+    }
+
+    @Test
+    fun journey1_quickAdd_undo_andSheetsSync() {
+        val haircut = EventType("haircut", "Haircut", 0xFF1E5AA8, "✂️", isPreset = true, createdAt = 100)
+        seedAndSync(types = listOf(haircut))
+        launchAppRoot()
+
+        // Tap preset on Home -> verify Undo snackbar appears and event exists locally
+        compose.onAllNodesWithText("Haircut").onFirst().performClick()
+        compose.waitUntil(5_000) { app.container.repository.snapshot.value.events.size == 1 }
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("Undo").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Undo").assertIsDisplayed()
+
+        // Tap Undo -> verify event deleted
+        compose.onNodeWithText("Undo").performClick()
+        compose.waitUntil(5_000) { app.container.repository.snapshot.value.events.isEmpty() }
+
+        // Tap preset again -> sync -> verify row written to FakeGoogle Events sheet
+        compose.onAllNodesWithText("Haircut").onFirst().performClick()
+        compose.waitUntil(5_000) { app.container.repository.snapshot.value.events.size == 1 }
+        val loggedEvent = app.container.repository.snapshot.value.events.single()
+
+        runBlocking { app.container.repository.syncNow() }
+        val eventRows = app.google.dump(app.mainSpreadsheetId(), SheetSchema.EVENTS_SHEET).drop(1)
+        assertEquals(1, eventRows.size)
+        assertEquals(loggedEvent.id, eventRows[0][0])
+        assertEquals("haircut", eventRows[0][2])
+    }
+
+    @Test
+    fun journey2_typeTemplateAndReminder_quickTimeAndCopyLastNote_syncsEightColSchema() {
+        val oil = EventType("oil", "Oil change", 0xFFE08A1E, "🚗", isPreset = true, createdAt = 100)
+        seedAndSync(types = listOf(oil))
+        launchAppRoot()
+
+        // Go to Types tab and edit Oil change to set reminderDays = 90 and noteTemplate
+        compose.onNodeWithText("Types").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Oil change").performClick()
+        compose.waitForIdle()
+
+        compose.onNodeWithText("Reminder interval (days)").performScrollTo().performTextInput("90")
+        compose.onNodeWithText("Default note template").performScrollTo().performTextInput("Odometer:\nCost:")
+        compose.onNodeWithText("Save").performClick()
+        compose.waitUntil(5_000) {
+            val t = app.container.repository.snapshot.value.type("oil")
+            t?.reminderDays == 90 && t.noteTemplate == "Odometer:\nCost:"
+        }
+
+        // Open EventEditor from Home FAB -> select Oil change -> verify template auto-filled
+        compose.onNodeWithText("Quick add").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithContentDescription("New event").performClick()
+        compose.waitForIdle()
+
+        // Only 1 type exists so EventEditor auto-selects it and auto-fills the template
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("Odometer:\nCost:", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+
+        // Update note with actual values and pick "Yesterday" quick time chip
+        val noteField = compose.onNode(hasSetTextAction() and hasText("Odometer:\nCost:", substring = true))
+        noteField.performScrollTo()
+        noteField.performTextReplacement("Odometer: 42000\nCost: 85")
+
+        val beforeClickNow = nowEpochSeconds()
+        compose.onNodeWithText("Yesterday").performScrollTo().performClick()
+        compose.onNodeWithText("Save").performClick()
+
+        compose.waitUntil(5_000) { app.container.repository.snapshot.value.events.size == 1 }
+        val savedEvent = app.container.repository.snapshot.value.events.single()
+        assertEquals("Odometer: 42000\nCost: 85", savedEvent.note)
+        assertTrue(
+            "Expected yesterday timestamp within 120s of now-86400",
+            abs((beforeClickNow - day) - savedEvent.timestamp) < 120,
+        )
+
+        // Open a new EventEditor -> verify "Copy last note" chip copies previous event's note
+        compose.onNodeWithContentDescription("New event").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Copy last note").performScrollTo().assertIsDisplayed().performClick()
+        compose.waitForIdle()
+        compose.onNode(hasSetTextAction() and hasText("Odometer: 42000\nCost: 85", substring = true))
+            .assertIsDisplayed()
+        compose.onNodeWithContentDescription("Cancel").performClick()
+        compose.waitForIdle()
+
+        // Sync and verify 8-col EventTypes & Events rows in FakeGoogle
+        runBlocking { app.container.repository.syncNow() }
+        val mainId = app.mainSpreadsheetId()
+        val typesTable = app.google.dump(mainId, SheetSchema.TYPES_SHEET)
+        assertEquals(SheetSchema.TYPE_HEADERS, typesTable[0])
+        assertEquals(8, typesTable[1].size)
+        assertEquals("90", typesTable[1][6])
+        assertEquals("Odometer:\nCost:", typesTable[1][7])
+
+        val eventsTable = app.google.dump(mainId, SheetSchema.EVENTS_SHEET)
+        assertEquals(2, eventsTable.size) // header + 1 event
+        assertEquals("Odometer: 42000\nCost: 85", eventsTable[1][3])
+    }
+
+    @Test
+    fun journey3_eventsScreen_searchFiltersSmartLinksCalendarAndNavigation() {
+        val now = nowEpochSeconds()
+        val types = listOf(
+            EventType("oil", "Oil change", 0xFFE08A1E, "🚗", true, 100, reminderDays = 90),
+            EventType("haircut", "Haircut", 0xFF1E5AA8, "✂️", true, 100),
+            EventType("dentist", "Dentist", 0xFF7B4FC9, "🦷", true, 100),
+        )
+        val events = listOf(
+            Event(
+                id = "e1",
+                timestamp = now - 1 * day,
+                typeId = "oil",
+                note = "Shop https://maps.app.goo.gl/shop1 call +91 98765 43210",
+                attachment = Attachment("file1234567890", "oil-receipt.pdf", "application/pdf"),
+            ),
+            Event(id = "e2", timestamp = now - 5 * day, typeId = "haircut", note = "Fade with Sam"),
+            Event(id = "e3", timestamp = now - 60 * day, typeId = "dentist", note = "Routine checkup"),
+        )
+        seedAndSync(types, events)
+        launchAppRoot()
+
+        compose.onNodeWithText("Events").performClick()
+        compose.waitForIdle()
+
+        // Initial total is 3, newest event selected with SmartNoteText & Calendar button
+        compose.onNodeWithText("1 / 3").assertIsDisplayed()
+        assertTrue(
+            compose.onAllNodesWithText("https://maps.app.goo.gl/shop1", substring = true)
+                .fetchSemanticsNodes().isNotEmpty(),
+        )
+        compose.onAllNodesWithText("https://maps.app.goo.gl/shop1", substring = true)
+            .onFirst()
+            .assertIsDisplayed()
+        compose.onNodeWithContentDescription("Schedule next in Google Calendar").assertIsDisplayed()
+
+        // Prev / Next navigation regression
+        compose.onNodeWithContentDescription("Next (older) event").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("2 / 3").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Previous (newer) event").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("1 / 3").assertIsDisplayed()
+
+        // Filter: 30 days -> excludes 60d-old dentist event
+        compose.onNodeWithText("30 days").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("1 / 2").assertIsDisplayed()
+
+        // Filter: Has attachment -> only Oil change remains
+        compose.onNodeWithText("Has attachment").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("1 / 1").assertIsDisplayed()
+
+        // Reset quick filters
+        compose.onNodeWithText("Has attachment").performClick()
+        compose.onNodeWithText("All time").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("1 / 3").assertIsDisplayed()
+
+        // Search by note
+        compose.onNode(hasSetTextAction()).performTextInput("Sam")
+        compose.waitForIdle()
+        compose.onNodeWithText("1 / 1").assertIsDisplayed()
+
+        // Search by attachment filename
+        compose.onNodeWithContentDescription("Clear search").performClick()
+        compose.waitForIdle()
+        compose.onNode(hasSetTextAction()).performTextInput("oil-receipt")
+        compose.waitForIdle()
+        compose.onNodeWithText("1 / 1").assertIsDisplayed()
+    }
+
+    @Test
+    fun journey4_shareSheetIntent_opensPrefilledEditor_andSavesToRepositoryAndSheets() {
+        val types = listOf(
+            EventType("haircut", "Haircut", 0xFF1E5AA8, "✂️", true, 100),
+            EventType("oil", "Oil change", 0xFFE08A1E, "🚗", true, 100),
+        )
+        seedAndSync(types)
+        launchAppRoot()
+
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "Garage Invoice")
+            putExtra(Intent.EXTRA_TEXT, "Paid $85 for synthetic oil")
+            putExtra(ShortcutManagerCompat.EXTRA_SHORTCUT_ID, "${ShortcutsManager.SHORTCUT_PREFIX}oil")
+        }
+        incomingIntents.value = shareIntent
+
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("New event").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNode(hasSetTextAction() and hasText("Garage Invoice\nPaid $85 for synthetic oil"))
+            .assertIsDisplayed()
+
+        compose.onNodeWithText("Save").performClick()
+        compose.waitUntil(5_000) { app.container.repository.snapshot.value.events.size == 1 }
+        val saved = app.container.repository.snapshot.value.events.single()
+        assertEquals("oil", saved.typeId)
+        assertEquals("Garage Invoice\nPaid $85 for synthetic oil", saved.note)
+
+        runBlocking { app.container.repository.syncNow() }
+        val rows = app.google.dump(app.mainSpreadsheetId(), SheetSchema.EVENTS_SHEET).drop(1)
+        assertEquals(1, rows.size)
+        assertEquals("oil", rows[0][2])
+        assertEquals("Garage Invoice\nPaid $85 for synthetic oil", rows[0][3])
+    }
+
+    @Test
+    fun journey5_deepLinkQuickLogAndEditMode() {
+        val haircut = EventType(
+            id = "haircut",
+            name = "Haircut",
+            color = 0xFF1E5AA8,
+            emoji = "✂️",
+            isPreset = true,
+            createdAt = 100,
+            noteTemplate = "Stylist:",
+        )
+        seedAndSync(types = listOf(haircut))
+        launchAppRoot()
+
+        // 1. Immediate quick-log deep link
+        incomingIntents.value = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("eventtracker://log?type=Haircut&note=NFC+tap"),
+        )
+        compose.waitUntil(5_000) { app.container.repository.snapshot.value.events.size == 1 }
+        assertEquals("NFC tap", app.container.repository.snapshot.value.events.single().note)
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("Undo").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Undo").assertIsDisplayed()
+
+        // 2. Edit-mode deep link opens EventEditor pre-populated with type's noteTemplate
+        incomingIntents.value = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("eventtracker://log?type=Haircut&edit=true"),
+        )
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("New event").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNode(hasSetTextAction() and hasText("Stylist:")).assertIsDisplayed()
+    }
+
+    @Test
+    fun journey6_backgroundReceiver_widgets_andQuickLogSheet() {
+        val now = nowEpochSeconds()
+        val haircut = EventType("haircut", "Haircut", 0xFF1E5AA8, "✂️", true, 100, reminderDays = 30)
+        val oil = EventType("oil", "Oil change", 0xFFE08A1E, "🚗", true, 100, reminderDays = 30)
+        seedAndSync(
+            types = listOf(haircut, oil),
+            events = listOf(Event("old1", now - 40 * day, "haircut")),
+        )
+
+        // 1. LogEventActionReceiver: ACTION_LOG_EVENT then ACTION_UNDO_EVENT
+        val receiver = LogEventActionReceiver()
+        receiver.onReceive(
+            app,
+            Intent(LogEventActionReceiver.ACTION_LOG_EVENT).apply {
+                putExtra(LogEventActionReceiver.EXTRA_TYPE_ID, "haircut")
+                putExtra(LogEventActionReceiver.EXTRA_NOTE, "From widget")
+            },
+        )
+        awaitCondition { app.container.repository.snapshot.value.events.size == 2 }
+        val added = app.container.repository.snapshot.value.events.single { it.note == "From widget" }
+
+        receiver.onReceive(
+            app,
+            Intent(LogEventActionReceiver.ACTION_UNDO_EVENT).apply {
+                putExtra(LogEventActionReceiver.EXTRA_EVENT_ID, added.id)
+            },
+        )
+        awaitCondition { app.container.repository.snapshot.value.events.size == 1 }
+        assertFalse(app.container.repository.snapshot.value.events.any { it.id == added.id })
+
+        // 2. QuickLogWidgetProvider & StatusWidgetProvider build RemoteViews cleanly
+        val manager = AppWidgetManager.getInstance(app)
+        val shadowManager = Shadows.shadowOf(manager)
+        val quickWidgetId = shadowManager.createWidget(QuickLogWidgetProvider::class.java, R.layout.widget_quick_log)
+        val statusWidgetId = shadowManager.createWidget(StatusWidgetProvider::class.java, R.layout.widget_status)
+        QuickLogWidgetProvider().onUpdate(app, manager, intArrayOf(quickWidgetId))
+        StatusWidgetProvider().onUpdate(app, manager, intArrayOf(statusWidgetId))
+        assertNotNull(shadowManager.getViewFor(quickWidgetId))
+        assertNotNull(shadowManager.getViewFor(statusWidgetId))
+
+        // 3. Render QuickLogSheet (QuickLogActivity content) and tap a preset to log
+        compose.setContent {
+            EventTrackerTheme {
+                val snap by app.container.repository.snapshot.collectAsState()
+                QuickLogSheet(
+                    presets = snap.types.filter { it.isPreset },
+                    onLog = { app.container.quickLogType(it.id) },
+                    onOpenApp = {},
+                    onDismiss = {},
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Quick log").assertIsDisplayed()
+        compose.onNodeWithText("Oil change").performClick()
+        compose.waitUntil(5_000) {
+            app.container.repository.snapshot.value.events.any { it.typeId == "oil" }
+        }
+    }
+
+    @Test
+    fun journey7_settingsRemindersToggle_homeDueBadges_andAllTabsRegression() {
+        val now = nowEpochSeconds()
+        val haircut = EventType("haircut", "Haircut", 0xFF1E5AA8, "✂️", true, 100, reminderDays = 30)
+        val oil = EventType("oil", "Oil change", 0xFFE08A1E, "🚗", true, 100, reminderDays = 30)
+        val events = listOf(
+            Event("h1", now - 35 * day, "haircut"), // 5 days overdue
+            Event("o1", now - 28 * day, "oil"), // due in 2 days
+        )
+        seedAndSync(listOf(haircut, oil), events)
+        Shadows.shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        launchAppRoot()
+
+        // Home screen displays Overdue and Due Soon badges
+        compose.onNodeWithText("Overdue 5d").assertIsDisplayed()
+        compose.onNodeWithText("Due in 2d").assertIsDisplayed()
+
+        // Open Settings and toggle Due & overdue reminders
+        assertFalse(app.container.remindersEnabled.value)
+        compose.onNodeWithContentDescription("Settings").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Due & overdue reminders").performScrollTo().assertIsDisplayed()
+        compose.onNode(isToggleable()).performScrollTo().performClick()
+        compose.waitForIdle()
+        assertTrue(app.container.remindersEnabled.value)
+
+        compose.onNode(isToggleable()).performClick()
+        compose.waitForIdle()
+        assertFalse(app.container.remindersEnabled.value)
+
+        compose.onNodeWithText("Close").performClick()
+        compose.waitForIdle()
+
+        // Navigate across all 4 tabs without crashes or regressions
+        compose.onNodeWithText("Events").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("1 / 2").assertIsDisplayed()
+
+        compose.onNodeWithText("Charts").performClick()
+        compose.waitForIdle()
+
+        compose.onNodeWithText("Types").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Event types").assertIsDisplayed()
+
+        compose.onNodeWithText("Quick add").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Overdue 5d").assertIsDisplayed()
+    }
+}

@@ -15,6 +15,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material3.Button
@@ -25,6 +26,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
@@ -40,6 +42,8 @@ import io.github.ddastoor.eventtracker.data.Event
 import io.github.ddastoor.eventtracker.data.EventType
 import io.github.ddastoor.eventtracker.data.Snapshot
 import io.github.ddastoor.eventtracker.data.SyncStatus
+import io.github.ddastoor.eventtracker.stats.DueState
+import io.github.ddastoor.eventtracker.stats.DueStatus
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -52,6 +56,7 @@ fun HomeScreen(
     onOpenEvent: (String) -> Unit,
     onCreateType: () -> Unit,
     onManageTypes: () -> Unit,
+    dueByTypeId: Map<String, DueStatus> = emptyMap(),
 ) {
     if (snapshot.types.isEmpty()) {
         PullToRefreshBox(isRefreshing = status.running, onRefresh = onRefresh, modifier = Modifier.fillMaxSize()) {
@@ -91,7 +96,14 @@ fun HomeScreen(
             }
             items(presets, key = { it.id }) { type ->
                 val (count, last) = stats[type.id] ?: (0 to null)
-                PresetButton(type, count, last, onClick = { onQuickAdd(type) }, onLongClick = { onAddWithDetails(type) })
+                PresetButton(
+                    type = type,
+                    count = count,
+                    last = last,
+                    due = dueByTypeId[type.id],
+                    onClick = { onQuickAdd(type) },
+                    onLongClick = { onAddWithDetails(type) },
+                )
             }
             if (recent.isNotEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
@@ -111,7 +123,14 @@ fun HomeScreen(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun PresetButton(type: EventType, count: Int, last: Long?, onClick: () -> Unit, onLongClick: () -> Unit) {
+private fun PresetButton(
+    type: EventType,
+    count: Int,
+    last: Long?,
+    due: DueStatus?,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
     val haptics = LocalHapticFeedback.current
     val bg = type.composeColor
     val fg = contentColorOn(bg)
@@ -119,7 +138,7 @@ private fun PresetButton(type: EventType, count: Int, last: Long?, onClick: () -
         colors = CardDefaults.cardColors(containerColor = bg, contentColor = fg),
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 96.dp)
+            .heightIn(min = 104.dp)
             .combinedClickable(
                 onClick = {
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -146,6 +165,29 @@ private fun PresetButton(type: EventType, count: Int, last: Long?, onClick: () -
                 style = MaterialTheme.typography.bodySmall,
                 color = fg.copy(alpha = 0.85f),
             )
+            if (due?.state == DueState.OVERDUE || due?.state == DueState.DUE_SOON) {
+                val isOverdue = due.state == DueState.OVERDUE
+                val badgeText = when {
+                    isOverdue -> "Overdue ${-due.daysUntilDue}d"
+                    due.daysUntilDue == 0 -> "Due today"
+                    else -> "Due in ${due.daysUntilDue}d"
+                }
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = if (isOverdue) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.tertiaryContainer,
+                    contentColor = if (isOverdue) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onTertiaryContainer,
+                    modifier = Modifier.padding(top = 2.dp),
+                ) {
+                    Text(
+                        text = badgeText,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                }
+            }
         }
     }
 }

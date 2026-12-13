@@ -17,6 +17,10 @@ data class EventType(
     val isPreset: Boolean = true,
     /** Epoch seconds. */
     val createdAt: Long = 0,
+    /** Optional custom reminder interval in days; null falls back to average gap from history. */
+    val reminderDays: Int? = null,
+    /** Optional default note template pre-filled when logging this event type. */
+    val noteTemplate: String = "",
 ) {
     companion object {
         val DEFAULT_COLORS: List<Long> = listOf(

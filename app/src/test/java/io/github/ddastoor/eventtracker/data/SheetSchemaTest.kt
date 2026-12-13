@@ -46,4 +46,44 @@ class SheetSchemaTest {
         assertEquals(0xFF1E5AA8, SheetSchema.hexToColor("#1e5aa8"))
         assertNull(SheetSchema.hexToColor("blue"))
     }
+
+    @Test
+    fun `types round trip with reminderDays and noteTemplate`() {
+        val t = EventType(
+            id = "id2",
+            name = "Oil change",
+            color = 0xFFE08A1E,
+            emoji = "🚗",
+            isPreset = true,
+            createdAt = 5678,
+            reminderDays = 90,
+            noteTemplate = "Odometer:\nCost:",
+        )
+        val row = SheetSchema.typeToRow(t)
+        assertEquals(8, row.size)
+        assertEquals("90", (row[6] as JsonPrimitive).content)
+        assertEquals("Odometer:\nCost:", (row[7] as JsonPrimitive).content)
+        assertEquals(t, SheetSchema.rowToType(row, 0))
+    }
+
+    @Test
+    fun `legacy 6-column type row parses cleanly with default reminderDays and noteTemplate`() {
+        val legacyRow = listOf(
+            JsonPrimitive("legacy1"),
+            JsonPrimitive("Dentist"),
+            JsonPrimitive("#7B4FC9"),
+            JsonPrimitive("🦷"),
+            JsonPrimitive(true),
+            JsonPrimitive(1700000000L),
+        )
+        val parsed = SheetSchema.rowToType(legacyRow, 0)!!
+        assertEquals("legacy1", parsed.id)
+        assertEquals("Dentist", parsed.name)
+        assertEquals(0xFF7B4FC9, parsed.color)
+        assertEquals("🦷", parsed.emoji)
+        assertEquals(true, parsed.isPreset)
+        assertEquals(1700000000L, parsed.createdAt)
+        assertNull(parsed.reminderDays)
+        assertEquals("", parsed.noteTemplate)
+    }
 }

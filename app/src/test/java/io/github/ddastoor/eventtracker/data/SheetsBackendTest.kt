@@ -174,4 +174,46 @@ class SheetsBackendTest {
         // New events go to the newest shard, whose Events tab was created on demand.
         assertEquals(listOf("e1"), google.dump(orphan.id, EVENTS_SHEET).drop(1).map { it[0] })
     }
+
+    @Test
+    fun `upgrades legacy 6-column EventTypes header to 8 columns without corrupting existing rows`() = runBlocking {
+        // Seed a legacy spreadsheet layout with only the original 6 EventTypes columns.
+        val root = google.createFile("Event Tracker", SheetsBackend.FOLDER_MIME, null, mapOf(GoogleApi.APP_KEY to "root"))
+        google.createFile("Attachments", SheetsBackend.FOLDER_MIME, root.id, mapOf(GoogleApi.APP_KEY to "files"))
+        val data = google.createFile("Event Tracker Data", SheetsBackend.SHEET_MIME, root.id, mapOf(GoogleApi.APP_KEY to "data"))
+        val tabs = google.spreadsheets.getValue(data.id)
+        tabs[0].title = TYPES_SHEET
+        tabs += FakeGoogle.Tab(101, EVENTS_SHEET)
+        tabs += FakeGoogle.Tab(102, SHARDS_SHEET)
+
+        val legacyHeaders = listOf("id", "name", "color", "emoji", "preset", "createdAt")
+            .map { kotlinx.serialization.json.JsonPrimitive(it) }
+        val legacyRow = listOf(
+            kotlinx.serialization.json.JsonPrimitive("t1"),
+            kotlinx.serialization.json.JsonPrimitive("Haircut"),
+            kotlinx.serialization.json.JsonPrimitive("#1E5AA8"),
+            kotlinx.serialization.json.JsonPrimitive("✂️"),
+            kotlinx.serialization.json.JsonPrimitive(true),
+            kotlinx.serialization.json.JsonPrimitive(100L),
+        )
+        google.updateValues(data.id, "$TYPES_SHEET!A1:F1", listOf(legacyHeaders))
+        google.appendValues(data.id, "$TYPES_SHEET!A1:F1", listOf(legacyRow))
+        google.updateValues(data.id, "$EVENTS_SHEET!A1:H1", listOf(SheetSchema.EVENT_HEADERS.map { kotlinx.serialization.json.JsonPrimitive(it) }))
+        google.updateValues(data.id, "$SHARDS_SHEET!A1:D1", listOf(SheetSchema.SHARD_HEADERS.map { kotlinx.serialization.json.JsonPrimitive(it) }))
+
+        val backend = SheetsBackend(google)
+        val snap = backend.fetch(Snapshot())
+
+        // Header row upgraded to all 8 columns, existing row preserved intact.
+        assertEquals(SheetSchema.TYPE_HEADERS, google.dump(data.id, TYPES_SHEET)[0])
+        assertEquals(listOf(haircut), snap.types)
+        assertEquals(null, snap.types[0].reminderDays)
+        assertEquals("", snap.types[0].noteTemplate)
+
+        // Updating with new 8-column fields round-trips cleanly.
+        val updated = haircut.copy(reminderDays = 30, noteTemplate = "Barber:")
+        backend.apply(Op.UpsertType(updated))
+        val after = backend.fetch(snap)
+        assertEquals(listOf(updated), after.types)
+    }
 }

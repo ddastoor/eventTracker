@@ -1,4 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Event Tracker</string>
+    <string name="quick_log_tile_label">Quick log</string>
+    <string name="widget_quick_log_label">Quick Log</string>
+    <string name="widget_quick_log_description">Log your favorite event presets in one tap</string>
+    <string name="widget_status_label">Days Since</string>
+    <string name="widget_status_description">See how long since your tracked events and what is due</string>
+    <string name="widget_empty_message">Sign in &amp; add presets in Event Tracker</string>
+    <string name="widget_open_app">Open</string>
+    <string name="widget_quick_log_more">+</string>
 </resources>

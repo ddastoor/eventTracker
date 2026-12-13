@@ -125,7 +125,8 @@ class SheetsBackend(
         val headerRanges = tabs.map { (title, headers) -> "$title!A1:${column(headers.size)}1" }
         val current = api.batchGet(spreadsheetId, headerRanges)
         tabs.forEachIndexed { i, (_, headers) ->
-            if (current[i].firstOrNull().isNullOrEmpty()) {
+            val existingHeaders = current[i].firstOrNull().orEmpty()
+            if (existingHeaders.size < headers.size) {
                 api.updateValues(spreadsheetId, headerRanges[i], listOf(headers.map(::JsonPrimitive)))
             }
         }

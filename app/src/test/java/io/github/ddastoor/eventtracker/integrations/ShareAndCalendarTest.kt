@@ -1,0 +1,116 @@
+package io.github.ddastoor.eventtracker.integrations
+
+import android.content.Intent
+import android.net.Uri
+import android.provider.CalendarContract
+import androidx.core.content.pm.ShortcutManagerCompat
+import io.github.ddastoor.eventtracker.data.Event
+import io.github.ddastoor.eventtracker.data.EventType
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class ShareAndCalendarTest {
+    private val day = 86_400L
+    private val now = 1_750_000_000L
+
+    @Test
+    fun `ShareHelper returns null for null or non-SEND intents and empty SEND intents`() {
+        assertNull(ShareHelper.parse(null))
+        assertNull(ShareHelper.parse(Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com"))))
+        assertNull(ShareHelper.parse(Intent(Intent.ACTION_SEND).apply { type = "text/plain" }))
+        assertNull(
+            ShareHelper.parse(
+                Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, "   ")
+                    putExtra(Intent.EXTRA_SUBJECT, "  ")
+                },
+            ),
+        )
+    }
+
+    @Test
+    fun `ShareHelper parses plain text, subject, stream URI, and Direct Share shortcut id`() {
+        val uri = Uri.parse("content://example.provider/receipt.pdf")
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/pdf"
+            putExtra(Intent.EXTRA_SUBJECT, "Receipt #42")
+            putExtra(Intent.EXTRA_TEXT, "Paid at Auto Shop")
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(ShortcutManagerCompat.EXTRA_SHORTCUT_ID, "${ShortcutsManager.SHORTCUT_PREFIX}oil")
+        }
+
+        val share = ShareHelper.parse(intent)
+        assertNotNull(share)
+        share!!
+        assertEquals("Paid at Auto Shop", share.text)
+        assertEquals("Receipt #42", share.subject)
+        assertEquals(uri, share.streamUri)
+        assertEquals("application/pdf", share.mimeType)
+        assertEquals("oil", share.shortcutTypeId)
+        assertEquals("Receipt #42\nPaid at Auto Shop", ShareHelper.buildInitialNote(share))
+    }
+
+    @Test
+    fun `ShareHelper ignores non-preset shortcut ids and deduplicates subject in buildInitialNote`() {
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "Invoice 101")
+            putExtra(Intent.EXTRA_TEXT, "invoice 101 - paid in full")
+            putExtra(ShortcutManagerCompat.EXTRA_SHORTCUT_ID, "other_shortcut")
+        }
+
+        val share = ShareHelper.parse(intent)!!
+        assertNull(share.shortcutTypeId)
+        assertEquals("invoice 101 - paid in full", ShareHelper.buildInitialNote(share))
+
+        val subjectOnly = ShareHelper.IncomingShare(
+            text = null,
+            subject = "Only subject",
+            streamUri = null,
+            mimeType = "text/plain",
+            shortcutTypeId = null,
+        )
+        assertEquals("Only subject", ShareHelper.buildInitialNote(subjectOnly))
+
+        val textOnly = ShareHelper.IncomingShare(
+            text = "Only body",
+            subject = null,
+            streamUri = null,
+            mimeType = "text/plain",
+            shortcutTypeId = null,
+        )
+        assertEquals("Only body", ShareHelper.buildInitialNote(textOnly))
+    }
+
+    @Test
+    fun `CalendarHelper builds ACTION_INSERT intent with predicted times, title, and description`() {
+        val type = EventType(id = "oil", name = "Oil change", reminderDays = 90)
+        val events = listOf(Event("e1", timestamp = now - 20 * day, typeId = "oil"))
+
+        val intent = CalendarHelper.buildScheduleNextIntent(
+            type = type,
+            events = events,
+            nowEpochSeconds = now,
+            extraNote = "Use 5W-30 synthetic",
+        )
+
+        val expectedBeginMillis = (now + 70 * day) * 1000L
+        assertEquals(Intent.ACTION_INSERT, intent.action)
+        assertEquals(CalendarContract.Events.CONTENT_URI, intent.data)
+        assertEquals("Oil change", intent.getStringExtra(CalendarContract.Events.TITLE))
+        assertEquals(expectedBeginMillis, intent.getLongExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, -1L))
+        assertEquals(expectedBeginMillis + 3_600_000L, intent.getLongExtra(CalendarContract.EXTRA_EVENT_END_TIME, -1L))
+        val description = intent.getStringExtra(CalendarContract.Events.DESCRIPTION).orEmpty()
+        assertTrue(description.contains("Use 5W-30 synthetic"))
+        assertTrue(description.contains("Custom interval: every 90 days"))
+    }
+}

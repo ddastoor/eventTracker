@@ -9,10 +9,20 @@ import com.google.android.gms.auth.api.identity.AuthorizationResult
 import io.github.ddastoor.eventtracker.auth.GoogleAuth
 import io.github.ddastoor.eventtracker.data.AttachmentStore
 import io.github.ddastoor.eventtracker.data.AuthRequiredException
+import io.github.ddastoor.eventtracker.data.Event
 import io.github.ddastoor.eventtracker.data.GoogleApi
 import io.github.ddastoor.eventtracker.data.LocalStore
+import io.github.ddastoor.eventtracker.data.Op
 import io.github.ddastoor.eventtracker.data.Repository
 import io.github.ddastoor.eventtracker.data.SheetsBackend
+import io.github.ddastoor.eventtracker.data.Snapshot
+import io.github.ddastoor.eventtracker.data.newId
+import io.github.ddastoor.eventtracker.data.nowEpochSeconds
+import io.github.ddastoor.eventtracker.integrations.ShortcutsManager
+import io.github.ddastoor.eventtracker.reminders.ReminderPreferences
+import io.github.ddastoor.eventtracker.reminders.ReminderScheduler
+import io.github.ddastoor.eventtracker.sync.SyncScheduler
+import io.github.ddastoor.eventtracker.widgets.WidgetUpdater
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -20,6 +30,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
 
 open class EventTrackerApp : Application() {
     lateinit var container: AppContainer
@@ -38,6 +49,11 @@ open class EventTrackerApp : Application() {
 class AppContainer(private val app: Application, private val connectToGoogle: Boolean = true) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val prefs = app.getSharedPreferences("eventtracker", Context.MODE_PRIVATE)
+    private val snapshotListeners = CopyOnWriteArrayList<(Snapshot) -> Unit>()
+
+    /** Optional hook invoked whenever the local snapshot changes (e.g. widgets/shortcuts refresh). */
+    @Volatile
+    var onSnapshotUpdated: ((Snapshot) -> Unit)? = null
 
     val auth = GoogleAuth(app)
     val api = GoogleApi(auth)
@@ -46,7 +62,21 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
         cacheDir = File(app.cacheDir, "attachments"),
         api = api,
     )
-    val repository = Repository(LocalStore(File(app.filesDir, "data")), attachments, scope)
+    val repository = Repository(
+        local = LocalStore(File(app.filesDir, "data")),
+        attachments = attachments,
+        scope = scope,
+        onSyncRequested = {
+            if (connectToGoogle) SyncScheduler.schedule(app)
+        },
+        onSnapshotChanged = { snap ->
+            notifySnapshotUpdated(snap)
+        },
+    )
+
+    val reminderPrefs = ReminderPreferences(app)
+    private val _remindersEnabled = MutableStateFlow(reminderPrefs.isEnabled)
+    val remindersEnabled: StateFlow<Boolean> = _remindersEnabled.asStateFlow()
 
     private val _account = MutableStateFlow(prefs.getString(KEY_ACCOUNT, null))
     /** Email of the signed-in Google account, or null when signed out. */
@@ -56,9 +86,18 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
     val spreadsheetUrl: String? get() = backend?.spreadsheetUrl
 
     init {
+        if (connectToGoogle) {
+            addSnapshotListener { snap ->
+                ShortcutsManager.refreshDynamicShortcuts(app, snap)
+                WidgetUpdater.updateAll(app)
+            }
+        }
         _account.value?.let { email ->
             auth.accountEmail = email.takeIf { it.contains('@') }
             connect()
+            if (connectToGoogle && repository.pendingOps.value.isNotEmpty()) {
+                SyncScheduler.schedule(app)
+            }
         }
         app.getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(
             object : ConnectivityManager.NetworkCallback() {
@@ -67,10 +106,44 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
         )
     }
 
+    fun addSnapshotListener(listener: (Snapshot) -> Unit) {
+        snapshotListeners += listener
+    }
+
+    fun notifySnapshotUpdated(snapshot: Snapshot = repository.snapshot.value) {
+        onSnapshotUpdated?.invoke(snapshot)
+        snapshotListeners.forEach { it(snapshot) }
+    }
+
+    fun setRemindersEnabled(enabled: Boolean) {
+        reminderPrefs.isEnabled = enabled
+        _remindersEnabled.value = enabled
+        if (connectToGoogle) {
+            ReminderScheduler.syncSchedule(app, enabled)
+        }
+    }
+
+    /** Logs a single occurrence of [typeId] right now from background/widget/notification flows. */
+    fun quickLogType(typeId: String, note: String = ""): Event? {
+        if (repository.snapshot.value.type(typeId) == null) return null
+        val event = Event(id = newId(), timestamp = nowEpochSeconds(), typeId = typeId, note = note)
+        repository.submit(Op.UpsertEvent(event))
+        if (connectToGoogle) SyncScheduler.schedule(app)
+        return event
+    }
+
+    /** Deletes a recently quick-logged event and schedules sync. */
+    fun undoEvent(eventId: String) {
+        val shard = repository.snapshot.value.events.firstOrNull { it.id == eventId }?.shard.orEmpty()
+        repository.submit(Op.DeleteEvent(eventId, shard))
+        if (connectToGoogle) SyncScheduler.schedule(app)
+    }
+
     private fun connect() {
         if (!connectToGoogle) return
         backend = SheetsBackend(api).also { repository.backend = it }
         repository.requestSync()
+        ReminderScheduler.syncSchedule(app, reminderPrefs.isEnabled)
     }
 
     /** Called after the user approved access in Google's consent screen (or silently). */
@@ -96,6 +169,10 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
         backend = null
         prefs.edit { remove(KEY_ACCOUNT) }
         _account.value = null
+        if (connectToGoogle) {
+            SyncScheduler.cancel(app)
+            ReminderScheduler.syncSchedule(app, false)
+        }
     }
 
     private companion object {
