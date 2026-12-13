@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -40,6 +41,8 @@ class Repository(
     private val local: LocalStore,
     private val attachments: AttachmentStore,
     private val scope: CoroutineScope,
+    private val onSyncRequested: (() -> Unit)? = null,
+    private val onSnapshotChanged: ((Snapshot) -> Unit)? = null,
 ) {
     private val remote = MutableStateFlow(local.loadSnapshot())
     private val pending = MutableStateFlow(local.loadOps())
@@ -63,6 +66,11 @@ class Repository(
         scope.launch {
             for (request in syncRequests) syncNow()
         }
+        onSnapshotChanged?.let { listener ->
+            scope.launch {
+                snapshot.drop(1).collect { listener(it) }
+            }
+        }
     }
 
     fun submit(op: Op) {
@@ -71,6 +79,7 @@ class Repository(
             pending.value = pending.value + fixed
             local.saveOps(pending.value)
         }
+        onSyncRequested?.invoke()
         requestSync()
     }
 

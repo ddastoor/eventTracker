@@ -12,6 +12,8 @@ import io.github.ddastoor.eventtracker.data.EventType
 import io.github.ddastoor.eventtracker.data.Op
 import io.github.ddastoor.eventtracker.data.newId
 import io.github.ddastoor.eventtracker.data.nowEpochSeconds
+import io.github.ddastoor.eventtracker.stats.DueCalculator
+import io.github.ddastoor.eventtracker.stats.DueStatus
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
@@ -29,6 +31,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val snapshot = repo.snapshot
     val status = repo.status
     val pendingOps = repo.pendingOps
+    val remindersEnabled: StateFlow<Boolean> = container.remindersEnabled
 
     /** Ids of events/types with changes still waiting to reach Google. */
     val pendingIds: StateFlow<Set<String>> = repo.pendingOps.map { ops ->
@@ -42,11 +45,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
 
+    val dueByTypeId: StateFlow<Map<String, DueStatus>> = repo.snapshot
+        .map { snap -> DueCalculator.computeAll(snap, nowEpochSeconds()) }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.Eagerly,
+            DueCalculator.computeAll(repo.snapshot.value, nowEpochSeconds()),
+        )
+
     val spreadsheetUrl: String? get() = container.spreadsheetUrl
 
+    fun setRemindersEnabled(enabled: Boolean) = container.setRemindersEnabled(enabled)
+
     /** Logs an event of [type] right now. Returns it so the UI can offer "Undo". */
-    fun quickAdd(type: EventType): Event {
-        val event = Event(id = newId(), timestamp = nowEpochSeconds(), typeId = type.id)
+    fun quickAdd(type: EventType, note: String = ""): Event {
+        val event = Event(id = newId(), timestamp = nowEpochSeconds(), typeId = type.id, note = note.trim())
         repo.submit(Op.UpsertEvent(event))
         return event
     }

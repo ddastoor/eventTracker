@@ -1,5 +1,6 @@
 package io.github.ddastoor.eventtracker.ui
 
+import android.widget.Toast
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -11,17 +12,20 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudUpload
@@ -30,7 +34,9 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.OpenInFull
-import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Event as CalendarEventIcon
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalIconButton
@@ -39,6 +45,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
@@ -55,6 +63,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -69,7 +78,18 @@ import androidx.compose.ui.window.DialogProperties
 import io.github.ddastoor.eventtracker.data.Event
 import io.github.ddastoor.eventtracker.data.Snapshot
 import io.github.ddastoor.eventtracker.data.SyncStatus
+import io.github.ddastoor.eventtracker.data.nowEpochSeconds
+import io.github.ddastoor.eventtracker.integrations.CalendarHelper
+import io.github.ddastoor.eventtracker.stats.DueCalculator
 import kotlinx.coroutines.launch
+import java.time.LocalDate
+import java.time.ZoneId
+
+enum class EventDateFilter(val label: String) {
+    ALL("All time"),
+    DAYS_30("30 days"),
+    THIS_YEAR("This year"),
+}
 
 private sealed interface ListRow {
     data class Header(val title: String) : ListRow
@@ -90,12 +110,32 @@ fun EventsScreen(
     onCreateType: () -> Unit,
 ) {
     var filter by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var hasAttachmentOnly by rememberSaveable { mutableStateOf(false) }
+    var dateFilter by rememberSaveable { mutableStateOf(EventDateFilter.ALL) }
+    var searchFocused by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf<Event?>(null) }
 
-    val events = remember(snapshot.events, filter) {
-        snapshot.events
-            .filter { filter.isEmpty() || it.typeId in filter }
-            .sortedWith(compareByDescending<Event> { it.timestamp }.thenBy { it.id })
+    val typesById = remember(snapshot.types) { snapshot.types.associateBy { it.id } }
+    val sinceEpochSeconds = remember(dateFilter) {
+        when (dateFilter) {
+            EventDateFilter.ALL -> null
+            EventDateFilter.DAYS_30 -> nowEpochSeconds() - 30L * 86_400L
+            EventDateFilter.THIS_YEAR -> LocalDate.now(ZoneId.systemDefault())
+                .withDayOfYear(1)
+                .atStartOfDay(ZoneId.systemDefault())
+                .toEpochSecond()
+        }
+    }
+    val events = remember(snapshot.events, typesById, filter, searchQuery, hasAttachmentOnly, sinceEpochSeconds) {
+        DueCalculator.filterEvents(
+            events = snapshot.events,
+            typesById = typesById,
+            selectedTypeIds = filter,
+            query = searchQuery,
+            hasAttachmentOnly = hasAttachmentOnly,
+            sinceEpochSeconds = sinceEpochSeconds,
+        ).sortedWith(compareByDescending<Event> { it.timestamp }.thenBy { it.id })
     }
     val rows = remember(events) {
         buildList<ListRow> {
@@ -141,7 +181,7 @@ fun EventsScreen(
             .fillMaxSize()
             .focusRequester(focus)
             .onPreviewKeyEvent { ev ->
-                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                if (searchFocused || ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 when (ev.key) {
                     Key.DirectionUp, Key.K -> { move(-1); true }
                     Key.DirectionDown, Key.J -> { move(1); true }
@@ -157,13 +197,53 @@ fun EventsScreen(
             }
             return@Column
         }
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = { searchQuery = it },
+            singleLine = true,
+            leadingIcon = { Icon(Icons.Outlined.Search, null) },
+            trailingIcon = if (searchQuery.isNotEmpty()) {
+                {
+                    IconButton(onClick = { searchQuery = "" }) {
+                        Icon(Icons.Outlined.Close, "Clear search")
+                    }
+                }
+            } else {
+                null
+            },
+            placeholder = { Text("Search notes, files, types…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 2.dp)
+                .onFocusChanged { searchFocused = it.isFocused },
+        )
+        QuickFilterRow(
+            hasAttachmentOnly = hasAttachmentOnly,
+            onToggleAttachment = { hasAttachmentOnly = !hasAttachmentOnly },
+            dateFilter = dateFilter,
+            onDateFilterChange = { dateFilter = it },
+        )
         TypeFilterRow(snapshot, filter) { filter = it }
+        val hasActiveFilter = filter.isNotEmpty() || searchQuery.isNotBlank() || hasAttachmentOnly || dateFilter != EventDateFilter.ALL
         if (events.isEmpty()) {
             PullToRefreshBox(isRefreshing = status.running, onRefresh = { vm.sync() }, modifier = Modifier.fillMaxSize()) {
                 EmptyState(
                     "No events",
-                    if (filter.isEmpty()) "Use the buttons on the Quick add tab or the + button to log one." else "No events of the selected types.",
-                )
+                    if (!hasActiveFilter) {
+                        "Use the buttons on the Quick add tab or the + button to log one."
+                    } else {
+                        "No events match your current search or filters."
+                    },
+                ) {
+                    if (hasActiveFilter) {
+                        OutlinedButton(onClick = {
+                            filter = emptyList()
+                            searchQuery = ""
+                            hasAttachmentOnly = false
+                            dateFilter = EventDateFilter.ALL
+                        }) { Text("Clear filters") }
+                    }
+                }
             }
             return@Column
         }
@@ -221,6 +301,33 @@ fun EventsScreen(
             },
             onDismiss = { confirmDelete = null },
         )
+    }
+}
+
+@Composable
+private fun QuickFilterRow(
+    hasAttachmentOnly: Boolean,
+    onToggleAttachment: () -> Unit,
+    dateFilter: EventDateFilter,
+    onDateFilterChange: (EventDateFilter) -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        FilterChip(
+            selected = hasAttachmentOnly,
+            onClick = onToggleAttachment,
+            label = { Text("Has attachment") },
+            leadingIcon = { Icon(Icons.Filled.AttachFile, null, Modifier.size(16.dp)) },
+        )
+        EventDateFilter.entries.forEach { df ->
+            FilterChip(
+                selected = dateFilter == df,
+                onClick = { onDateFilterChange(df) },
+                label = { Text(df.label) },
+            )
+        }
     }
 }
 
@@ -318,81 +425,207 @@ private fun DetailPane(
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var fullScreen by remember { mutableStateOf(false) }
+    val type = event?.let { snapshot.type(it.typeId) }
     Surface(modifier, color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.fillMaxSize()) {
-            // Navigation + actions
-            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                FilledTonalIconButton(onClick = onUp, enabled = position > 1) { Icon(Icons.Filled.KeyboardArrowUp, "Previous (newer) event") }
-                FilledTonalIconButton(onClick = onDown, enabled = position in 1 until total) { Icon(Icons.Filled.KeyboardArrowDown, "Next (older) event") }
-                Text(
-                    if (position > 0) "$position / $total" else "",
-                    style = MaterialTheme.typography.labelMedium,
-                    modifier = Modifier.padding(horizontal = 8.dp),
-                )
-                Spacer(Modifier.weight(1f))
+            // Navigation + actions (left cluster scrolls horizontally if narrow/large font so actions never clip).
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FilledTonalIconButton(onClick = onUp, enabled = position > 1) {
+                        Icon(Icons.Filled.KeyboardArrowUp, "Previous (newer) event")
+                    }
+                    FilledTonalIconButton(onClick = onDown, enabled = position in 1 until total) {
+                        Icon(Icons.Filled.KeyboardArrowDown, "Next (older) event")
+                    }
+                    Text(
+                        if (position > 0) "$position / $total" else "",
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 6.dp),
+                    )
+                }
+                IconButton(
+                    onClick = {
+                        if (event != null && type != null) {
+                            val opened = CalendarHelper.openScheduleNext(
+                                context = ctx,
+                                type = type,
+                                events = snapshot.events,
+                                extraNote = event.note,
+                            )
+                            if (!opened) {
+                                Toast.makeText(ctx, "No calendar app available", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    },
+                    enabled = event != null && type != null,
+                ) {
+                    Icon(Icons.Outlined.CalendarEventIcon, "Schedule next in Google Calendar")
+                }
                 IconButton(onClick = onEdit, enabled = event != null) { Icon(Icons.Filled.Edit, "Edit event") }
                 IconButton(onClick = onDelete, enabled = event != null) { Icon(Icons.Filled.Delete, "Delete event") }
             }
             if (event == null) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Select an event") }
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { Text("Select an event") }
                 return@Column
             }
-            val type = snapshot.type(event.typeId)
-            Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                TypeAvatar(type, 40.dp)
-                Column(Modifier.padding(start = 12.dp)) {
-                    Text(type?.name ?: "Unknown type", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        "${Fmt.dateTime(event.timestamp)} · ${Fmt.relative(event.timestamp)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-            if (event.note.isNotBlank()) {
-                Text(
-                    event.note,
-                    style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                )
-            }
             val att = event.attachment
-            if (att == null) {
-                Box(Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
-                    Text("No file attached", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            val eventHeader: @Composable () -> Unit = {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TypeAvatar(type, 40.dp)
+                    Column(Modifier.padding(start = 12.dp)) {
+                        Text(
+                            type?.name ?: "Unknown type",
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            "${Fmt.dateTime(event.timestamp)} · ${Fmt.relative(event.timestamp)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
-            } else {
-                Row(Modifier.padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Filled.AttachFile, null, Modifier.size(16.dp))
-                    Text(
-                        att.name,
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f).padding(start = 4.dp),
-                    )
-                    IconButton(onClick = { fullScreen = true }) { Icon(Icons.Filled.OpenInFull, "Full screen") }
-                    IconButton(onClick = {
-                        scope.launch {
-                            runCatching { vm.attachments.open(att) }.onSuccess { openExternally(ctx, it, att) }
-                        }
-                    }) { Icon(Icons.AutoMirrored.Filled.OpenInNew, "Open with another app") }
-                }
-                AttachmentViewer(att, vm.attachments, Modifier.fillMaxSize().padding(horizontal = 8.dp).padding(bottom = 8.dp))
-                if (fullScreen) {
-                    Dialog(onDismissRequest = { fullScreen = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-                        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
-                            Column {
-                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(4.dp)) {
-                                    Text(att.name, Modifier.weight(1f).padding(start = 12.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    IconButton(onClick = { fullScreen = false }) {
-                                        Icon(Icons.Filled.Close, "Close")
-                                    }
-                                }
-                                AttachmentViewer(att, vm.attachments, Modifier.fillMaxSize())
+            }
+            val attachmentBar: @Composable () -> Unit = {
+                if (att != null) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.Filled.AttachFile, null, Modifier.size(16.dp))
+                        Text(
+                            att.name,
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).padding(start = 4.dp),
+                        )
+                        IconButton(onClick = { fullScreen = true }) { Icon(Icons.Filled.OpenInFull, "Full screen") }
+                        IconButton(onClick = {
+                            scope.launch {
+                                runCatching { vm.attachments.open(att) }.onSuccess { openExternally(ctx, it, att) }
                             }
+                        }) { Icon(Icons.AutoMirrored.Filled.OpenInNew, "Open with another app") }
+                    }
+                }
+            }
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                when {
+                    att == null -> {
+                        val scrollState = rememberScrollState()
+                        LaunchedEffect(event.id) { scrollState.scrollTo(0) }
+                        Column(
+                            Modifier
+                                .fillMaxSize()
+                                .verticalScroll(scrollState)
+                                .padding(bottom = 8.dp),
+                        ) {
+                            eventHeader()
+                            if (event.note.isNotBlank()) {
+                                SmartNoteText(
+                                    text = event.note,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                                )
+                                Text(
+                                    "No file attached",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                                )
+                            } else {
+                                Box(
+                                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 24.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text("No file attached", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                    maxHeight < 240.dp -> {
+                        val scrollState = rememberScrollState()
+                        LaunchedEffect(event.id) { scrollState.scrollTo(0) }
+                        Column(
+                            Modifier
+                                .fillMaxSize()
+                                .verticalScroll(scrollState)
+                                .padding(bottom = 8.dp),
+                        ) {
+                            eventHeader()
+                            if (event.note.isNotBlank()) {
+                                SmartNoteText(
+                                    text = event.note,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                                )
+                            }
+                            attachmentBar()
+                            AttachmentViewer(
+                                att,
+                                vm.attachments,
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(180.dp)
+                                    .padding(horizontal = 8.dp),
+                            )
+                        }
+                    }
+                    else -> {
+                        Column(Modifier.fillMaxSize()) {
+                            eventHeader()
+                            if (event.note.isNotBlank()) {
+                                val noteScrollState = rememberScrollState()
+                                LaunchedEffect(event.id) { noteScrollState.scrollTo(0) }
+                                Box(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 104.dp)
+                                        .verticalScroll(noteScrollState)
+                                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                                ) {
+                                    SmartNoteText(
+                                        text = event.note,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                    )
+                                }
+                            }
+                            attachmentBar()
+                            AttachmentViewer(
+                                att,
+                                vm.attachments,
+                                Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f)
+                                    .padding(horizontal = 8.dp)
+                                    .padding(bottom = 8.dp),
+                            )
+                        }
+                    }
+                }
+            }
+            if (att != null && fullScreen) {
+                Dialog(onDismissRequest = { fullScreen = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+                    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
+                        Column {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(4.dp)) {
+                                Text(att.name, Modifier.weight(1f).padding(start = 12.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                IconButton(onClick = { fullScreen = false }) {
+                                    Icon(Icons.Filled.Close, "Close")
+                                }
+                            }
+                            AttachmentViewer(att, vm.attachments, Modifier.fillMaxSize())
                         }
                     }
                 }

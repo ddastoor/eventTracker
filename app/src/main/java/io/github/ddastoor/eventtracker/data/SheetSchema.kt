@@ -10,7 +10,7 @@ import kotlinx.serialization.json.contentOrNull
 /**
  * Layout of the two tables in the Google Sheet and conversion between rows and models.
  *
- * EventTypes: id | name | color | emoji | preset | createdAt
+ * EventTypes: id | name | color | emoji | preset | createdAt | reminderDays | noteTemplate
  * Events:     id | timestamp | typeId | note | fileLink | fileId | fileName | fileMimeType
  * Shards:     seq | spreadsheetId | link | createdAt     (index of the spreadsheets holding Events)
  */
@@ -19,14 +19,14 @@ object SheetSchema {
     const val EVENTS_SHEET = "Events"
     const val SHARDS_SHEET = "Shards"
 
-    val TYPE_HEADERS = listOf("id", "name", "color", "emoji", "preset", "createdAt")
+    val TYPE_HEADERS = listOf("id", "name", "color", "emoji", "preset", "createdAt", "reminderDays", "noteTemplate")
     val EVENT_HEADERS = listOf(
         "id", "timestamp", "typeId", "note", "fileLink", "fileId", "fileName", "fileMimeType",
     )
 
     val SHARD_HEADERS = listOf("seq", "spreadsheetId", "link", "createdAt")
 
-    const val TYPES_LAST_COL = "F"
+    const val TYPES_LAST_COL = "H"
     const val SHARDS_LAST_COL = "D"
     const val EVENTS_LAST_COL = "H"
     /** Column letters used for targeted reads. */
@@ -40,6 +40,8 @@ object SheetSchema {
         JsonPrimitive(t.emoji),
         JsonPrimitive(t.isPreset),
         JsonPrimitive(t.createdAt),
+        JsonPrimitive(t.reminderDays?.toString() ?: ""),
+        JsonPrimitive(t.noteTemplate),
     )
 
     fun eventToRow(e: Event): List<JsonElement> {
@@ -68,6 +70,8 @@ object SheetSchema {
             emoji = row.str(3).trim(),
             isPreset = row.bool(4) ?: true,
             createdAt = row.long(5) ?: 0,
+            reminderDays = (row.str(6).trim().toIntOrNull() ?: row.long(6)?.toInt())?.takeIf { it > 0 },
+            noteTemplate = row.str(7),
         )
     }
 
