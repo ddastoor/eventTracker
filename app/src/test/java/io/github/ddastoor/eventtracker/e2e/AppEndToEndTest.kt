@@ -22,6 +22,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.core.content.pm.ShortcutManagerCompat
 import io.github.ddastoor.eventtracker.AppContainer
+import io.github.ddastoor.eventtracker.BuildConfig
 import io.github.ddastoor.eventtracker.EventTrackerApp
 import io.github.ddastoor.eventtracker.R
 import io.github.ddastoor.eventtracker.data.Attachment
@@ -435,6 +436,7 @@ class AppEndToEndTest {
         }
         compose.waitForIdle()
         compose.onNodeWithText("Quick log").assertIsDisplayed()
+        compose.onNodeWithText("v${BuildConfig.VERSION_NAME}").assertIsDisplayed()
         compose.onNodeWithText("Oil change").performClick()
         compose.waitUntil(5_000) {
             app.container.repository.snapshot.value.events.any { it.typeId == "oil" }
@@ -489,5 +491,32 @@ class AppEndToEndTest {
         compose.onNodeWithText("Quick add").performClick()
         compose.waitForIdle()
         compose.onNodeWithText("Overdue 5d").assertIsDisplayed()
+    }
+
+    @Test
+    fun journey8_versionBadgeDisplayedOnHomeSettingsAndSignIn() {
+        val versionBadge = "v${BuildConfig.VERSION_NAME}"
+        val haircut = EventType("haircut", "Haircut", 0xFF1E5AA8, "✂️", true, 100)
+        seedAndSync(types = listOf(haircut))
+        launchAppRoot()
+
+        // HomeScreen TopAppBar displays both title and synced version badge
+        compose.onNodeWithText("Event Tracker").assertIsDisplayed()
+        compose.onNodeWithText(versionBadge).assertIsDisplayed()
+
+        // Settings dialog displays exact same BuildConfig.VERSION_NAME
+        compose.onNodeWithContentDescription("Settings").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Version ${BuildConfig.VERSION_NAME}").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Close").performClick()
+        compose.waitForIdle()
+
+        // Sign out -> SignInScreen displays both Event Tracker heading and synced version badge
+        vm.signOut()
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("Sign in with Google").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Event Tracker").assertIsDisplayed()
+        compose.onNodeWithText(versionBadge).assertIsDisplayed()
     }
 }

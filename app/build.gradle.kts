@@ -9,6 +9,11 @@ plugins {
 
 // CI passes the run number so every build installs as an update over the previous one.
 val buildNumber = (System.getenv("BUILD_NUMBER") ?: "1").toInt()
+val appVersionName = System.getenv("APP_VERSION")?.ifBlank { null } ?: "1.0.$buildNumber"
+
+base {
+    archivesName.set("EventTracker-v$appVersionName")
+}
 
 android {
     namespace = "io.github.ddastoor.eventtracker"
@@ -19,7 +24,7 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = buildNumber
-        versionName = "1.0.$buildNumber"
+        versionName = appVersionName
     }
 
     // One fixed key for every build: Google sign-in identifies the app by package name + the

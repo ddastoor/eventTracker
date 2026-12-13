@@ -10,6 +10,9 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      BUILD_NUMBER: ${{ github.run_number }}
+      APP_VERSION: 1.0.${{ github.run_number }}
     steps:
       - uses: actions/checkout@v4
 
@@ -49,23 +52,30 @@ jobs:
         run: ./gradlew testDebugUnitTest
 
       - name: Build release APK
-        env:
-          BUILD_NUMBER: ${{ github.run_number }}
         run: |
           ./gradlew assembleRelease
-          cp app/build/outputs/apk/release/app-release.apk EventTracker.apk
+          RELEASE_APK="app/build/outputs/apk/release/EventTracker-v${APP_VERSION}-release.apk"
+          VERSIONED_APK="EventTracker-v${APP_VERSION}.apk"
+          test -f "$RELEASE_APK"
+          cp "$RELEASE_APK" "$VERSIONED_APK"
+          cp "$RELEASE_APK" EventTracker.apk
+          test -f "$VERSIONED_APK"
           APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner"
-          SHA1=$("$APKSIGNER" verify --print-certs EventTracker.apk | grep -m1 'SHA-1' | awk '{print $NF}' | sed 's/../&:/g; s/:$//' | tr a-f A-F)
+          SHA1=$("$APKSIGNER" verify --print-certs "$VERSIONED_APK" | grep -m1 'SHA-1' | awk '{print $NF}' | sed 's/../&:/g; s/:$//' | tr a-f A-F)
+          "$APKSIGNER" verify --print-certs EventTracker.apk >/dev/null
           echo "SIGNING_SHA1=$SHA1" >> "$GITHUB_ENV"
           {
-            echo "### Event Tracker build ${{ github.run_number }}"
-            echo "Signing certificate SHA-1 (register this in Google Cloud): \`$SHA1\`"
+            echo "### Event Tracker v${APP_VERSION} (build ${BUILD_NUMBER})"
+            echo "- APK: \`${VERSIONED_APK}\` (also published as \`EventTracker.apk\`)"
+            echo "- Signing certificate SHA-1 (register this in Google Cloud): \`$SHA1\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: EventTracker-${{ github.run_number }}
-          path: EventTracker.apk
+          name: EventTracker-v${{ env.APP_VERSION }}
+          path: |
+            EventTracker-v${{ env.APP_VERSION }}.apk
+            EventTracker.apk
 
       # Pushes to the default branch (or a manual run) publish a release, so the newest APK is
       # always at: https://github.com/<owner>/<repo>/releases/latest/download/EventTracker.apk
@@ -73,13 +83,18 @@ jobs:
         if: env.APP_KEY_CONFIGURED == 'true' && (github.ref_name == github.event.repository.default_branch || github.event_name == 'workflow_dispatch')
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: build-${{ github.run_number }}
-          name: Event Tracker 1.0.${{ github.run_number }}
+          tag_name: v${{ env.APP_VERSION }}
+          name: Event Tracker v${{ env.APP_VERSION }}
           target_commitish: ${{ github.sha }}
           make_latest: true
-          files: EventTracker.apk
+          files: |
+            EventTracker-v${{ env.APP_VERSION }}.apk
+            EventTracker.apk
           body: |
-            Install: open this page on your phone, download **EventTracker.apk** and open it
+            **Version:** `v${{ env.APP_VERSION }}` (build ${{ env.BUILD_NUMBER }})
+
+            Install: open this page on your phone, download **EventTracker-v${{ env.APP_VERSION }}.apk**
+            (or **EventTracker.apk** for the stable latest link) and open it
             (allow "Install unknown apps" for your browser when asked). Installs as an update over
             earlier builds.
 
