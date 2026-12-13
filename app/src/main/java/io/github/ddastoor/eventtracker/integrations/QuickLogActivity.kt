@@ -52,6 +52,7 @@ import io.github.ddastoor.eventtracker.MainActivity
 import io.github.ddastoor.eventtracker.data.EventType
 import io.github.ddastoor.eventtracker.reminders.ReminderNotifications
 import io.github.ddastoor.eventtracker.ui.EventTrackerTheme
+import io.github.ddastoor.eventtracker.ui.VersionBadge
 import io.github.ddastoor.eventtracker.ui.composeColor
 import io.github.ddastoor.eventtracker.ui.contentColorOn
 
@@ -144,12 +145,21 @@ internal fun QuickLogSheet(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "Quick log",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.SemiBold,
+                    Row(
                         modifier = Modifier.weight(1f),
-                    )
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "Quick log",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        VersionBadge()
+                    }
                     IconButton(onClick = onOpenApp) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.OpenInNew,

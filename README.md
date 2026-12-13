@@ -99,11 +99,12 @@ take effect).
 
 - **From GitHub Releases**: once the signing secrets are set (see *Signing key* below), every push
   to the default branch (or a manual run of the *Build APK* workflow under **Actions**) publishes a
-  release. On your phone open
+  `v1.0.<n>` release with both `EventTracker-v1.0.<n>.apk` and the stable `EventTracker.apk`
+  permalink. On your phone open
   `https://github.com/ddastoor/eventTracker/releases/latest/download/EventTracker.apk`, then
   open the download. Android will ask you to allow installing apps from your browser once.
 - **From any build**: open the workflow run under **Actions** and download the
-  `EventTracker-<n>` artifact (a zip with the APK inside).
+  `EventTracker-v1.0.<n>` artifact (a zip containing `EventTracker-v1.0.<n>.apk` and `EventTracker.apk`).
 
 Every build is signed with the same key, so new versions install as updates and keep your data.
 
@@ -148,7 +149,7 @@ installing the new build. Your data is safe in Google and comes back when you si
 Requirements: JDK 17+ and the Android SDK (`ANDROID_HOME` or `local.properties` with `sdk.dir`).
 
 ```bash
-./gradlew assembleRelease      # APK at app/build/outputs/apk/release/app-release.apk
+./gradlew assembleRelease      # APK at app/build/outputs/apk/release/EventTracker-v1.0.1-release.apk
 ./gradlew testDebugUnitTest    # unit tests (sync queue, sharding, charts math, Google API client)
 ./gradlew testDebugUnitTest -Pscreenshots   # also renders the UI to PNGs (Robolectric + Roborazzi)
 ```

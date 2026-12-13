@@ -114,6 +114,7 @@ fun SignInScreen(vm: AppViewModel) {
             Spacer(Modifier.height(48.dp))
             Icon(Icons.Filled.Insights, null, Modifier.size(72.dp), tint = MaterialTheme.colorScheme.primary)
             Text("Event Tracker", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.padding(top = 12.dp))
+            VersionBadge(modifier = Modifier.padding(top = 6.dp))
             Text(
                 "Log life events with one tap and see how often they happen. Your data is kept on this " +
                     "phone and synced to a Google Sheet in your own Google Drive.",
