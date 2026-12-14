@@ -77,6 +77,10 @@ data class Event(
     val numericValue: Double? = null,
     /** Optional unit for [numericValue] (e.g. "km", "₹", "kg"). */
     val valueUnit: String = "",
+    /** Optional linked Android Calendar Provider event id (`CalendarContract.Events._ID`) for 2-way sync. */
+    val calendarEventId: Long? = null,
+    /** Optional linked Google Tasks task id for 2-way sync. */
+    val googleTaskId: String? = null,
 )
 
 /** Everything the app knows about: both tables. */

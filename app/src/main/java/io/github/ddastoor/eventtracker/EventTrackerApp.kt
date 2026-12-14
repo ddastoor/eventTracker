@@ -2,15 +2,21 @@ package io.github.ddastoor.eventtracker
 
 import android.app.Application
 import android.content.Context
+import android.database.ContentObserver
 import android.net.ConnectivityManager
 import android.net.Network
+import android.os.Handler
+import android.os.Looper
+import android.provider.CalendarContract
 import androidx.core.content.edit
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import io.github.ddastoor.eventtracker.auth.GoogleAuth
 import io.github.ddastoor.eventtracker.data.AttachmentStore
 import io.github.ddastoor.eventtracker.data.AuthRequiredException
 import io.github.ddastoor.eventtracker.data.Event
+import io.github.ddastoor.eventtracker.data.EventType
 import io.github.ddastoor.eventtracker.data.GoogleApi
+import io.github.ddastoor.eventtracker.data.GoogleTasksApi
 import io.github.ddastoor.eventtracker.data.LocalStore
 import io.github.ddastoor.eventtracker.data.Op
 import io.github.ddastoor.eventtracker.data.Repository
@@ -20,6 +26,8 @@ import io.github.ddastoor.eventtracker.data.Workspace
 import io.github.ddastoor.eventtracker.data.WorkspaceStore
 import io.github.ddastoor.eventtracker.data.newId
 import io.github.ddastoor.eventtracker.data.nowEpochSeconds
+import io.github.ddastoor.eventtracker.integrations.CalendarSyncManager
+import io.github.ddastoor.eventtracker.integrations.ExternalScheduleReconciler
 import io.github.ddastoor.eventtracker.integrations.ShortcutsManager
 import io.github.ddastoor.eventtracker.reminders.ReminderPreferences
 import io.github.ddastoor.eventtracker.reminders.ReminderScheduler
@@ -28,13 +36,27 @@ import io.github.ddastoor.eventtracker.sync.SyncScheduler
 import io.github.ddastoor.eventtracker.widgets.WidgetUpdater
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
+
+/** Outcome of saving an event along with optional 2-way Calendar and Google Tasks synchronization. */
+data class ExternalSyncOutcome(
+    val event: Event,
+    val calendarSynced: Boolean = false,
+    val fallbackCalendarIntent: Boolean = false,
+    val tasksSynced: Boolean = false,
+    val tasksError: String? = null,
+)
 
 open class EventTrackerApp : Application() {
     lateinit var container: AppContainer
@@ -54,6 +76,9 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val prefs = app.getSharedPreferences("eventtracker", Context.MODE_PRIVATE)
     private val snapshotListeners = CopyOnWriteArrayList<(Snapshot) -> Unit>()
+    private val externalPullMutex = Mutex()
+    private var calendarObserver: ContentObserver? = null
+    private var calendarObserverJob: Job? = null
 
     /** Optional hook invoked whenever the local snapshot changes (e.g. widgets/shortcuts refresh). */
     @Volatile
@@ -61,6 +86,7 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
 
     val auth = GoogleAuth(app)
     val api = GoogleApi(auth)
+    var tasksApi = GoogleTasksApi(tokenProvider = { force -> auth.getTasksAccessToken(force) })
     val attachments = AttachmentStore(
         pendingDir = File(app.filesDir, "pending"),
         cacheDir = File(app.cacheDir, "attachments"),
@@ -99,6 +125,12 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
     private val _compressPhotos = MutableStateFlow(prefs.getBoolean(KEY_COMPRESS_PHOTOS, true))
     val compressPhotos: StateFlow<Boolean> = _compressPhotos.asStateFlow()
 
+    private val _calendarSyncEnabled = MutableStateFlow(prefs.getBoolean(KEY_CALENDAR_SYNC, false))
+    val calendarSyncEnabled: StateFlow<Boolean> = _calendarSyncEnabled.asStateFlow()
+
+    private val _tasksSyncEnabled = MutableStateFlow(prefs.getBoolean(KEY_TASKS_SYNC, false))
+    val tasksSyncEnabled: StateFlow<Boolean> = _tasksSyncEnabled.asStateFlow()
+
     private val _account = MutableStateFlow(prefs.getString(KEY_ACCOUNT, null))
     /** Email of the signed-in Google account, or null when signed out. */
     val account: StateFlow<String?> = _account.asStateFlow()
@@ -123,9 +155,13 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
                 SyncScheduler.schedule(app)
             }
         }
+        refreshCalendarObserver()
         app.getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(
             object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) = repository.requestSync()
+                override fun onAvailable(network: Network) {
+                    repository.requestSync()
+                    requestExternalSchedulePull()
+                }
             },
         )
     }
@@ -150,6 +186,193 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
     fun setCompressPhotos(enabled: Boolean) {
         prefs.edit { putBoolean(KEY_COMPRESS_PHOTOS, enabled) }
         _compressPhotos.value = enabled
+    }
+
+    fun setCalendarSyncEnabled(enabled: Boolean) {
+        prefs.edit { putBoolean(KEY_CALENDAR_SYNC, enabled) }
+        _calendarSyncEnabled.value = enabled
+        refreshCalendarObserver()
+    }
+
+    fun setTasksSyncEnabled(enabled: Boolean) {
+        prefs.edit { putBoolean(KEY_TASKS_SYNC, enabled) }
+        _tasksSyncEnabled.value = enabled
+    }
+
+    private fun refreshCalendarObserver() {
+        val shouldObserve = connectToGoogle &&
+            _calendarSyncEnabled.value &&
+            CalendarSyncManager.hasPermissions(app)
+        if (shouldObserve && calendarObserver == null) {
+            val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+                override fun onChange(selfChange: Boolean) {
+                    calendarObserverJob?.cancel()
+                    calendarObserverJob = scope.launch {
+                        delay(1_500L)
+                        runCatching { pullExternalScheduleChanges() }
+                    }
+                }
+            }
+            val registered = runCatching {
+                app.contentResolver.registerContentObserver(
+                    CalendarContract.Events.CONTENT_URI,
+                    true,
+                    observer,
+                )
+            }.isSuccess
+            if (registered) {
+                calendarObserver = observer
+            }
+        } else if (!shouldObserve && calendarObserver != null) {
+            calendarObserverJob?.cancel()
+            calendarObserverJob = null
+            runCatching { app.contentResolver.unregisterContentObserver(calendarObserver!!) }
+            calendarObserver = null
+        }
+    }
+
+    /**
+     * Saves [event] locally immediately (offline-first), then pushes updates to Android Calendar
+     * (`CalendarContract`) and/or Google Tasks when enabled or already linked.
+     */
+    suspend fun saveEventWithExternalSync(
+        event: Event,
+        type: EventType?,
+        syncCalendar: Boolean,
+        syncTasks: Boolean,
+    ): ExternalSyncOutcome {
+        repository.submit(Op.UpsertEvent(event))
+        if (type == null) return ExternalSyncOutcome(event)
+
+        var updated = event
+        var calendarSynced = false
+        var fallbackCalendarIntent = false
+        var tasksSynced = false
+        var tasksError: String? = null
+
+        val wantsCalendar = syncCalendar || updated.calendarEventId != null
+        if (wantsCalendar) {
+            if (CalendarSyncManager.hasPermissions(app)) {
+                val calId = withContext(Dispatchers.IO) {
+                    CalendarSyncManager.upsertCalendarEvent(app, _account.value, type, updated)
+                }
+                if (calId != null) {
+                    calendarSynced = true
+                    if (calId != updated.calendarEventId) {
+                        updated = updated.copy(calendarEventId = calId)
+                        repository.submit(Op.UpsertEvent(updated))
+                    }
+                } else if (syncCalendar) {
+                    fallbackCalendarIntent = true
+                }
+            } else if (syncCalendar) {
+                fallbackCalendarIntent = true
+            }
+        }
+
+        val wantsTasks = (syncTasks || updated.googleTaskId != null) && _tasksSyncEnabled.value
+        if (wantsTasks) {
+            val dueIso = ExternalScheduleReconciler.formatTaskDueIso(updated.timestamp)
+            val notes = updated.note.trim().ifEmpty { "Logged in Event Tracker" }
+            try {
+                val remote = if (updated.googleTaskId != null) {
+                    tasksApi.updateTask(updated.googleTaskId!!, type.name, notes, dueIso)
+                } else {
+                    tasksApi.createTask(type.name, notes, dueIso)
+                }
+                tasksSynced = true
+                if (remote.id.isNotBlank() && remote.id != updated.googleTaskId) {
+                    updated = updated.copy(googleTaskId = remote.id)
+                    repository.submit(Op.UpsertEvent(updated))
+                }
+            } catch (e: AuthRequiredException) {
+                tasksError = e.message ?: "Google Tasks access needs approval in Settings."
+            } catch (e: Exception) {
+                tasksError = e.message ?: "Could not sync with Google Tasks."
+            }
+        }
+
+        return ExternalSyncOutcome(
+            event = updated,
+            calendarSynced = calendarSynced,
+            fallbackCalendarIntent = fallbackCalendarIntent,
+            tasksSynced = tasksSynced,
+            tasksError = tasksError,
+        )
+    }
+
+    /**
+     * Pulls rescheduled/postponed timestamps from Android Calendar Provider and Google Tasks,
+     * updating local events (which sync right back to Google Sheets) and cross-propagating when
+     * an event is linked to both providers. Returns the number of rescheduled events updated.
+     */
+    suspend fun pullExternalScheduleChanges(): Int = externalPullMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val snap = repository.snapshot.value
+            val updatedEvents = linkedMapOf<String, Event>()
+            val movedByCalendar = mutableSetOf<String>()
+            val movedByTasks = mutableSetOf<String>()
+
+            if (_calendarSyncEnabled.value && CalendarSyncManager.hasPermissions(app)) {
+                val calChanges = CalendarSyncManager.pullCalendarReschedules(app, snap.events)
+                for ((event, newTs) in calChanges) {
+                    updatedEvents[event.id] = event.copy(timestamp = newTs)
+                    movedByCalendar += event.id
+                }
+            }
+
+            if (_tasksSyncEnabled.value) {
+                for (event in snap.events) {
+                    val taskId = event.googleTaskId ?: continue
+                    if (event.id in movedByCalendar) continue
+                    val remote = runCatching { tasksApi.getTask(taskId) }.getOrNull() ?: continue
+                    if (remote.deleted) continue
+                    val newTs = ExternalScheduleReconciler.reconcileTaskDue(event, remote.due, remote.status)
+                    if (newTs != null) {
+                        updatedEvents[event.id] = event.copy(timestamp = newTs)
+                        movedByTasks += event.id
+                    }
+                }
+            }
+
+            for ((id, updated) in updatedEvents) {
+                repository.submit(Op.UpsertEvent(updated))
+                val type = snap.type(updated.typeId) ?: continue
+                if (id in movedByCalendar && updated.googleTaskId != null && _tasksSyncEnabled.value) {
+                    val dueIso = ExternalScheduleReconciler.formatTaskDueIso(updated.timestamp)
+                    val notes = updated.note.trim().ifEmpty { "Logged in Event Tracker" }
+                    runCatching { tasksApi.updateTask(updated.googleTaskId, type.name, notes, dueIso) }
+                }
+                if (id in movedByTasks && updated.calendarEventId != null && _calendarSyncEnabled.value && CalendarSyncManager.hasPermissions(app)) {
+                    runCatching { CalendarSyncManager.upsertCalendarEvent(app, _account.value, type, updated) }
+                }
+            }
+
+            updatedEvents.size
+        }
+    }
+
+    /** Triggers a background pull of external schedule changes when 2-way sync is active. */
+    fun requestExternalSchedulePull() {
+        if (!connectToGoogle || _account.value == null) return
+        if (!_calendarSyncEnabled.value && !_tasksSyncEnabled.value) return
+        scope.launch { runCatching { pullExternalScheduleChanges() } }
+    }
+
+    /** Deletes an event locally and removes any linked Calendar event or Google Task cleanly. */
+    fun deleteEvent(eventId: String) {
+        val existing = repository.snapshot.value.events.firstOrNull { it.id == eventId }
+        repository.submit(Op.DeleteEvent(eventId, existing?.shard.orEmpty()))
+        if (existing != null) {
+            existing.calendarEventId?.let { calId ->
+                scope.launch { runCatching { CalendarSyncManager.deleteCalendarEvent(app, calId) } }
+            }
+            existing.googleTaskId?.let { taskId ->
+                if (_tasksSyncEnabled.value) {
+                    scope.launch { runCatching { tasksApi.deleteTask(taskId) } }
+                }
+            }
+        }
     }
 
     /** Returns elapsed seconds since last log of [typeId] if inside its cooldown window, else null. */
@@ -228,8 +451,7 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
 
     /** Deletes a recently quick-logged event and schedules sync. */
     fun undoEvent(eventId: String) {
-        val shard = repository.snapshot.value.events.firstOrNull { it.id == eventId }?.shard.orEmpty()
-        repository.submit(Op.DeleteEvent(eventId, shard))
+        deleteEvent(eventId)
         if (connectToGoogle) SyncScheduler.schedule(app)
     }
 
@@ -267,8 +489,15 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
         _activeWorkspace.value = Workspace.PERSONAL
         repository.switchStore(LocalStore(File(app.filesDir, "data")), null)
         backend = null
-        prefs.edit { remove(KEY_ACCOUNT) }
+        prefs.edit {
+            remove(KEY_ACCOUNT)
+            putBoolean(KEY_CALENDAR_SYNC, false)
+            putBoolean(KEY_TASKS_SYNC, false)
+        }
         _account.value = null
+        _calendarSyncEnabled.value = false
+        _tasksSyncEnabled.value = false
+        refreshCalendarObserver()
         if (connectToGoogle) {
             SyncScheduler.cancel(app)
             ReminderScheduler.syncSchedule(app, false)
@@ -278,5 +507,7 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
     private companion object {
         const val KEY_ACCOUNT = "account"
         const val KEY_COMPRESS_PHOTOS = "compress_photos"
+        const val KEY_CALENDAR_SYNC = "calendar_sync_enabled"
+        const val KEY_TASKS_SYNC = "tasks_sync_enabled"
     }
 }

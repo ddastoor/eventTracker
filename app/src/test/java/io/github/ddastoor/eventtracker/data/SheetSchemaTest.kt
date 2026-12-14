@@ -110,9 +110,9 @@ class SheetSchemaTest {
     }
 
     @Test
-    fun `events round trip 12-column schema with expiry, starred, value, and unit`() {
+    fun `events round trip 14-column schema with expiry, starred, value, unit, calendarEventId, and googleTaskId`() {
         val e = Event(
-            id = "e12",
+            id = "e14",
             timestamp = 1_750_000_000L,
             typeId = "t1",
             note = "Annual policy",
@@ -121,19 +121,24 @@ class SheetSchemaTest {
             isStarred = true,
             numericValue = 47_800.5,
             valueUnit = "km",
+            calendarEventId = 987654L,
+            googleTaskId = "gtask_xyz_123",
         )
         val row = SheetSchema.eventToRow(e)
-        assertEquals(12, SheetSchema.EVENT_HEADERS.size)
-        assertEquals(12, row.size)
+        assertEquals(14, SheetSchema.EVENT_HEADERS.size)
+        assertEquals("N", SheetSchema.EVENTS_LAST_COL)
+        assertEquals(14, row.size)
         assertEquals("1781536000", (row[8] as JsonPrimitive).content)
         assertEquals("true", (row[9] as JsonPrimitive).content)
         assertEquals("47800.5", (row[10] as JsonPrimitive).content)
         assertEquals("km", (row[11] as JsonPrimitive).content)
+        assertEquals("987654", (row[12] as JsonPrimitive).content)
+        assertEquals("gtask_xyz_123", (row[13] as JsonPrimitive).content)
         assertEquals(e, SheetSchema.rowToEvent(row, setOf("t1"), emptyMap()))
     }
 
     @Test
-    fun `legacy 6-column types and 8-column events parse with safe defaults for new fields`() {
+    fun `legacy 6-column types and 8-column and 12-column events parse with safe defaults for new fields`() {
         val legacyTypeRow = listOf(
             JsonPrimitive("legacy_type"),
             JsonPrimitive("Haircut"),
@@ -146,7 +151,7 @@ class SheetSchemaTest {
         assertNull(parsedType.cooldownMinutes)
         assertEquals("", parsedType.defaultUnit)
 
-        val legacyEventRow = listOf(
+        val legacy8ColEventRow = listOf(
             JsonPrimitive("legacy_ev"),
             JsonPrimitive(1_700_000_500L),
             JsonPrimitive("legacy_type"),
@@ -156,12 +161,37 @@ class SheetSchemaTest {
             JsonPrimitive("receipt.jpg"),
             JsonPrimitive("image/jpeg"),
         )
-        val parsedEvent = SheetSchema.rowToEvent(legacyEventRow, setOf("legacy_type"), emptyMap())!!
-        assertEquals("legacy_ev", parsedEvent.id)
-        assertEquals("legacyFile12345", parsedEvent.attachment?.fileId)
-        assertNull(parsedEvent.expiresAt)
-        assertEquals(false, parsedEvent.isStarred)
-        assertNull(parsedEvent.numericValue)
-        assertEquals("", parsedEvent.valueUnit)
+        val parsedEvent8 = SheetSchema.rowToEvent(legacy8ColEventRow, setOf("legacy_type"), emptyMap())!!
+        assertEquals("legacy_ev", parsedEvent8.id)
+        assertEquals("legacyFile12345", parsedEvent8.attachment?.fileId)
+        assertNull(parsedEvent8.expiresAt)
+        assertEquals(false, parsedEvent8.isStarred)
+        assertNull(parsedEvent8.numericValue)
+        assertEquals("", parsedEvent8.valueUnit)
+        assertNull(parsedEvent8.calendarEventId)
+        assertNull(parsedEvent8.googleTaskId)
+
+        val legacy12ColEventRow = listOf(
+            JsonPrimitive("legacy_ev_12"),
+            JsonPrimitive(1_750_000_000L),
+            JsonPrimitive("legacy_type"),
+            JsonPrimitive("Annual check"),
+            JsonPrimitive(""),
+            JsonPrimitive(""),
+            JsonPrimitive(""),
+            JsonPrimitive(""),
+            JsonPrimitive(1_781_536_000L),
+            JsonPrimitive("true"),
+            JsonPrimitive(47_800.5),
+            JsonPrimitive("km"),
+        )
+        val parsedEvent12 = SheetSchema.rowToEvent(legacy12ColEventRow, setOf("legacy_type"), emptyMap())!!
+        assertEquals("legacy_ev_12", parsedEvent12.id)
+        assertEquals(1_781_536_000L, parsedEvent12.expiresAt)
+        assertEquals(true, parsedEvent12.isStarred)
+        assertEquals(47_800.5, parsedEvent12.numericValue)
+        assertEquals("km", parsedEvent12.valueUnit)
+        assertNull(parsedEvent12.calendarEventId)
+        assertNull(parsedEvent12.googleTaskId)
     }
 }

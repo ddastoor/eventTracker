@@ -6,6 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import io.github.ddastoor.eventtracker.EventTrackerApp
+import io.github.ddastoor.eventtracker.ExternalSyncOutcome
 import io.github.ddastoor.eventtracker.data.Attachment
 import io.github.ddastoor.eventtracker.data.Event
 import io.github.ddastoor.eventtracker.data.EventType
@@ -38,6 +39,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val pendingOps = repo.pendingOps
     val remindersEnabled: StateFlow<Boolean> = container.remindersEnabled
     val compressPhotos: StateFlow<Boolean> = container.compressPhotos
+    val calendarSyncEnabled: StateFlow<Boolean> = container.calendarSyncEnabled
+    val tasksSyncEnabled: StateFlow<Boolean> = container.tasksSyncEnabled
     val workspaces: StateFlow<List<Workspace>> = container.workspaces
     val activeWorkspace: StateFlow<Workspace> = container.activeWorkspace
 
@@ -83,6 +86,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setCompressPhotos(enabled: Boolean) = container.setCompressPhotos(enabled)
 
+    fun setCalendarSyncEnabled(enabled: Boolean) = container.setCalendarSyncEnabled(enabled)
+
+    fun setTasksSyncEnabled(enabled: Boolean) = container.setTasksSyncEnabled(enabled)
+
+    suspend fun authorizeTasks(): AuthorizationResult = auth.authorizeTasks()
+
+    suspend fun saveEventWithExternalSync(
+        event: Event,
+        type: EventType?,
+        syncCalendar: Boolean,
+        syncTasks: Boolean,
+    ): ExternalSyncOutcome = container.saveEventWithExternalSync(event, type, syncCalendar, syncTasks)
+
+    fun pullExternalScheduleChanges() {
+        viewModelScope.launch { runCatching { container.pullExternalScheduleChanges() } }
+    }
+
     fun switchWorkspace(workspaceId: String) = container.switchWorkspace(workspaceId)
 
     suspend fun createSharedWorkspace(name: String): Pair<Workspace, String> =
@@ -123,16 +143,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun deleteEvent(id: String) {
-        val shard = snapshot.value.events.firstOrNull { it.id == id }?.shard.orEmpty()
-        repo.submit(Op.DeleteEvent(id, shard))
-    }
+    fun deleteEvent(id: String) = container.deleteEvent(id)
 
     fun saveType(type: EventType) = repo.submit(Op.UpsertType(type))
 
     fun deleteType(id: String) = repo.submit(Op.DeleteType(id))
 
-    fun sync() = repo.requestSync()
+    fun sync() {
+        container.requestExternalSchedulePull()
+        repo.requestSync()
+    }
 
     fun discardPending() = repo.discardPending()
 

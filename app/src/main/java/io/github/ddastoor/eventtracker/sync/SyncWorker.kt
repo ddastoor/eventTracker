@@ -23,7 +23,9 @@ class SyncWorker(
 
     override suspend fun doWork(): Result {
         val container = (applicationContext as? EventTrackerApp)?.container ?: return Result.success()
-        if (container.account.value == null || container.repository.pendingOps.value.isEmpty()) {
+        if (container.account.value == null) return Result.success()
+        val externalUpdates = runCatching { container.pullExternalScheduleChanges() }.getOrDefault(0)
+        if (externalUpdates == 0 && container.repository.pendingOps.value.isEmpty()) {
             return Result.success()
         }
         container.repository.syncNow()
