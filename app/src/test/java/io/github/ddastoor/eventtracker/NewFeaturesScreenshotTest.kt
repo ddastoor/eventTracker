@@ -23,9 +23,12 @@ import io.github.ddastoor.eventtracker.data.Event
 import io.github.ddastoor.eventtracker.data.EventType
 import io.github.ddastoor.eventtracker.data.LocalStore
 import io.github.ddastoor.eventtracker.data.Snapshot
+import io.github.ddastoor.eventtracker.data.nowEpochSeconds
 import io.github.ddastoor.eventtracker.integrations.QuickLogActivity
 import io.github.ddastoor.eventtracker.ui.AppRoot
 import io.github.ddastoor.eventtracker.ui.AppViewModel
+import io.github.ddastoor.eventtracker.ui.EventDraft
+import io.github.ddastoor.eventtracker.ui.EventEditor
 import io.github.ddastoor.eventtracker.ui.EventTrackerTheme
 import org.junit.Rule
 import org.junit.Test
@@ -200,6 +203,45 @@ class NewFeaturesScreenshotTest {
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w411dp-h915dp-xxhdpi", application = NewFeaturesSeededApp::class)
+class FutureEventCalendarScreenshotTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    @Test
+    fun futureEventEditorWithCalendarToggleOn() {
+        val app = RuntimeEnvironment.getApplication() as NewFeaturesSeededApp
+        val vm = AppViewModel(app)
+        val snap = app.container.repository.snapshot.value
+        val futureDraft = EventDraft(
+            id = null,
+            typeId = "dentist",
+            timestamp = nowEpochSeconds() + 3 * 86_400L,
+            note = "Semi-annual cleaning at Dr. Patel",
+            attachment = null,
+        )
+        compose.setContent {
+            EventTrackerTheme {
+                EventEditor(
+                    vm = vm,
+                    initial = futureDraft,
+                    types = snap.types,
+                    onDismiss = {},
+                    onSave = {},
+                    onDelete = {},
+                    allEvents = snap.events,
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Also add to Calendar").performClick()
+        compose.waitForIdle()
+        compose.onNode(isDialog()).captureRoboImage("$OUT/event_editor_future_calendar.png")
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35], qualifiers = "w411dp-h915dp-xxhdpi", application = NewFeaturesSeededApp::class)
 class QuickLogSheetScreenshotTest {
     @get:Rule
     val compose = createAndroidComposeRule<QuickLogActivity>()
@@ -254,5 +296,41 @@ class NarrowAccessibilityScreenshotTest {
         compose.onAllNodesWithText("Haircut").onLast().performClick()
         compose.waitForIdle()
         compose.onNode(isDialog()).captureRoboImage("$OUT/narrow_editor.png")
+    }
+
+    @Test
+    fun narrowFutureEventEditorAtLargeFontScale() {
+        val app = RuntimeEnvironment.getApplication() as NewFeaturesSeededApp
+        val vm = AppViewModel(app)
+        val snap = app.container.repository.snapshot.value
+        val futureDraft = EventDraft(
+            id = null,
+            typeId = "dentist",
+            timestamp = nowEpochSeconds() + 3 * 86_400L,
+            note = "Semi-annual cleaning at Dr. Patel",
+            attachment = null,
+        )
+        compose.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(
+                LocalDensity provides Density(density = baseDensity.density, fontScale = 1.3f),
+            ) {
+                EventTrackerTheme {
+                    EventEditor(
+                        vm = vm,
+                        initial = futureDraft,
+                        types = snap.types,
+                        onDismiss = {},
+                        onSave = {},
+                        onDelete = {},
+                        allEvents = snap.events,
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Also add to Calendar").performClick()
+        compose.waitForIdle()
+        compose.onNode(isDialog()).captureRoboImage("$OUT/narrow_editor_future_calendar.png")
     }
 }

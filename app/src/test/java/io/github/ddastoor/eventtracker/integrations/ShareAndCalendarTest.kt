@@ -7,6 +7,7 @@ import androidx.core.content.pm.ShortcutManagerCompat
 import io.github.ddastoor.eventtracker.data.Event
 import io.github.ddastoor.eventtracker.data.EventType
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -112,5 +113,45 @@ class ShareAndCalendarTest {
         val description = intent.getStringExtra(CalendarContract.Events.DESCRIPTION).orEmpty()
         assertTrue(description.contains("Use 5W-30 synthetic"))
         assertTrue(description.contains("Custom interval: every 90 days"))
+    }
+
+    @Test
+    fun `CalendarHelper isFutureEvent respects 60 second threshold`() {
+        assertTrue(CalendarHelper.isFutureEvent(now + 2 * day, now))
+        assertTrue(CalendarHelper.isFutureEvent(now + 120L, now))
+        assertTrue(CalendarHelper.isFutureEvent(now + CalendarHelper.FUTURE_THRESHOLD_SECONDS + 1L, now))
+        assertFalse(CalendarHelper.isFutureEvent(now + CalendarHelper.FUTURE_THRESHOLD_SECONDS, now))
+        assertFalse(CalendarHelper.isFutureEvent(now + 30L, now))
+        assertFalse(CalendarHelper.isFutureEvent(now, now))
+        assertFalse(CalendarHelper.isFutureEvent(now - day, now))
+    }
+
+    @Test
+    fun `CalendarHelper buildAddEventIntent populates exact event timestamp, title, and note`() {
+        val type = EventType(id = "dentist", name = "Dentist")
+        val futureTime = now + 3 * day
+        val eventWithNote = Event(
+            id = "e_future_1",
+            timestamp = futureTime,
+            typeId = "dentist",
+            note = "  Bring X-rays  ",
+        )
+
+        val intent = CalendarHelper.buildAddEventIntent(type, eventWithNote)
+        assertEquals(Intent.ACTION_INSERT, intent.action)
+        assertEquals(CalendarContract.Events.CONTENT_URI, intent.data)
+        assertEquals("Dentist", intent.getStringExtra(CalendarContract.Events.TITLE))
+        assertEquals("Bring X-rays", intent.getStringExtra(CalendarContract.Events.DESCRIPTION))
+        assertEquals(futureTime * 1000L, intent.getLongExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, -1L))
+        assertEquals((futureTime + 3600L) * 1000L, intent.getLongExtra(CalendarContract.EXTRA_EVENT_END_TIME, -1L))
+
+        val eventWithoutNote = Event(
+            id = "e_future_2",
+            timestamp = futureTime,
+            typeId = "dentist",
+            note = "   ",
+        )
+        val fallbackIntent = CalendarHelper.buildAddEventIntent(type, eventWithoutNote)
+        assertEquals("Logged in Event Tracker", fallbackIntent.getStringExtra(CalendarContract.Events.DESCRIPTION))
     }
 }

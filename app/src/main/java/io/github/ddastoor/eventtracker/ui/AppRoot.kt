@@ -73,8 +73,10 @@ import io.github.ddastoor.eventtracker.BuildConfig
 import io.github.ddastoor.eventtracker.data.EventType
 import io.github.ddastoor.eventtracker.data.SyncStatus
 import io.github.ddastoor.eventtracker.data.nowEpochSeconds
+import io.github.ddastoor.eventtracker.integrations.CalendarHelper
 import io.github.ddastoor.eventtracker.integrations.DeepLinkParser
 import io.github.ddastoor.eventtracker.integrations.ShareHelper
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -128,8 +130,10 @@ fun MainScreen(
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var authError by remember { mutableStateOf<String?>(null) }
 
+    val ctx = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    var futureCalendarSnackbarJob by remember { mutableStateOf<Job?>(null) }
     val reconnect = rememberGoogleAuthorizer(vm) { authError = it }
 
     fun newType() {
@@ -324,6 +328,33 @@ fun MainScreen(
                 vm.saveEvent(event)
                 selectedEventId = event.id
                 eventDraft = null
+                if (CalendarHelper.isFutureEvent(event.timestamp)) {
+                    val type = snapshot.type(event.typeId)
+                    if (type != null) {
+                        futureCalendarSnackbarJob?.cancel()
+                        futureCalendarSnackbarJob = scope.launch {
+                            snackbar.currentSnackbarData?.dismiss()
+                            val r = snackbar.showSnackbar(
+                                message = "Saved for ${Fmt.dateTime(event.timestamp)}",
+                                actionLabel = "Add to Calendar",
+                                duration = SnackbarDuration.Long,
+                            )
+                            if (r == SnackbarResult.ActionPerformed) {
+                                if (!CalendarHelper.openAddEvent(ctx, type, event)) {
+                                    Toast.makeText(ctx, "No calendar app available", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            onAddToCalendar = { event, type ->
+                futureCalendarSnackbarJob?.cancel()
+                futureCalendarSnackbarJob = null
+                snackbar.currentSnackbarData?.dismiss()
+                if (!CalendarHelper.openAddEvent(ctx, type, event)) {
+                    Toast.makeText(ctx, "No calendar app available", Toast.LENGTH_SHORT).show()
+                }
             },
             onDelete = { id ->
                 vm.deleteEvent(id)

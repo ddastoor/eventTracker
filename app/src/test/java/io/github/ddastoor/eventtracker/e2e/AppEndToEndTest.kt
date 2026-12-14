@@ -5,6 +5,7 @@ import android.appwidget.AppWidgetManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.CalendarContract
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.test.assertIsDisplayed
@@ -14,6 +15,7 @@ import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -518,5 +520,97 @@ class AppEndToEndTest {
         }
         compose.onNodeWithText("Event Tracker").assertIsDisplayed()
         compose.onNodeWithText(versionBadge).assertIsDisplayed()
+    }
+
+    @Test
+    fun journey9_futureEventOffersCalendarOptionAndSnackbar() {
+        val now = nowEpochSeconds()
+        val futureTimestamp = now + 2 * day
+        val dentist = EventType("dentist", "Dentist", 0xFF7B4FC9, "🦷", true, 100)
+        val haircut = EventType("haircut", "Haircut", 0xFF1E5AA8, "✂️", true, 100)
+        val futureEvent = Event("e_future", timestamp = futureTimestamp, typeId = "dentist", note = "Teeth cleaning")
+        val pastEvent = Event("e_past", timestamp = now - 2 * day, typeId = "haircut", note = "Quick trim")
+        seedAndSync(listOf(dentist, haircut), listOf(futureEvent, pastEvent))
+        launchAppRoot()
+
+        // 1. EventsScreen DetailPane shows "Add event to Google Calendar" for future event and
+        //    "Schedule next in Google Calendar" for past event.
+        compose.onNodeWithText("Events").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("1 / 2").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Add event to Google Calendar").assertIsDisplayed()
+
+        compose.onNodeWithContentDescription("Next (older) event").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("2 / 2").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Schedule next in Google Calendar").assertIsDisplayed()
+
+        compose.onNodeWithContentDescription("Previous (newer) event").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("1 / 2").assertIsDisplayed()
+
+        // 2. Open EventEditor for future event -> "Also add to Calendar" is visible;
+        //    tapping "Now" quick-time chip makes it disappear.
+        compose.onNodeWithContentDescription("Edit event").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Also add to Calendar").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Open Google Calendar after saving").assertIsDisplayed()
+
+        compose.onNodeWithText("Now").performScrollTo().performClick()
+        compose.waitForIdle()
+        assertTrue(
+            "Expected 'Also add to Calendar' to hide after selecting Now",
+            compose.onAllNodesWithText("Also add to Calendar").fetchSemanticsNodes().isEmpty(),
+        )
+        compose.onNodeWithContentDescription("Cancel").performClick()
+        compose.waitForIdle()
+
+        // 3. Save future event WITHOUT enabling toggle -> "Add to Calendar" snackbar appears.
+        compose.onNodeWithContentDescription("Edit event").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Also add to Calendar").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Save").performClick()
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("Add to Calendar").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Add to Calendar").assertIsDisplayed()
+
+        // 4. Save future event WITH toggle ON -> immediately launches Calendar ACTION_INSERT intent
+        //    and does NOT show the redundant "Add to Calendar" snackbar.
+        compose.onNodeWithContentDescription("Edit event").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Also add to Calendar").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Save").performClick()
+        compose.waitForIdle()
+
+        val startedIntent = Shadows.shadowOf(app).nextStartedActivity
+        assertNotNull("Expected Calendar ACTION_INSERT intent to be launched", startedIntent)
+        assertEquals(Intent.ACTION_INSERT, startedIntent!!.action)
+        assertEquals(CalendarContract.Events.CONTENT_URI, startedIntent.data)
+        assertEquals("Dentist", startedIntent.getStringExtra(CalendarContract.Events.TITLE))
+        assertEquals("Teeth cleaning", startedIntent.getStringExtra(CalendarContract.Events.DESCRIPTION))
+        assertEquals(futureTimestamp * 1000L, startedIntent.getLongExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, -1L))
+        assertEquals((futureTimestamp + 3600L) * 1000L, startedIntent.getLongExtra(CalendarContract.EXTRA_EVENT_END_TIME, -1L))
+        assertTrue(
+            "Expected no redundant 'Add to Calendar' snackbar when toggle was ON",
+            compose.onAllNodesWithText("Add to Calendar").fetchSemanticsNodes().isEmpty(),
+        )
+
+        // 5. Saving a current/past event does NOT show "Add to Calendar" snackbar.
+        compose.onNodeWithContentDescription("Add event").performClick()
+        compose.waitForIdle()
+        compose.onAllNodesWithText("Haircut").onLast().performClick()
+        compose.waitForIdle()
+        assertTrue(
+            compose.onAllNodesWithText("Also add to Calendar").fetchSemanticsNodes().isEmpty(),
+        )
+        compose.onNodeWithText("Save").performClick()
+        compose.waitUntil(5_000) { app.container.repository.snapshot.value.events.size == 3 }
+        compose.waitForIdle()
+        assertTrue(
+            "Expected no 'Add to Calendar' snackbar for current/past event",
+            compose.onAllNodesWithText("Add to Calendar").fetchSemanticsNodes().isEmpty(),
+        )
     }
 }

@@ -9,9 +9,43 @@ import io.github.ddastoor.eventtracker.data.EventType
 import io.github.ddastoor.eventtracker.data.nowEpochSeconds
 import io.github.ddastoor.eventtracker.stats.DueCalculator
 
-/** Helpers for scheduling the predicted next occurrence of an [EventType] in the user's calendar. */
+/** Helpers for adding future events or scheduling predicted next occurrences in the user's calendar. */
 object CalendarHelper {
     private const val ONE_HOUR_MILLIS = 3_600_000L
+    const val FUTURE_THRESHOLD_SECONDS: Long = 60L
+
+    fun isFutureEvent(
+        timestampEpochSeconds: Long,
+        nowEpochSeconds: Long = nowEpochSeconds(),
+    ): Boolean = timestampEpochSeconds > nowEpochSeconds + FUTURE_THRESHOLD_SECONDS
+
+    fun buildAddEventIntent(
+        type: EventType,
+        event: Event,
+    ): Intent {
+        val beginMillis = event.timestamp * 1000L
+        val endMillis = (event.timestamp + 3600L) * 1000L
+        val description = event.note.trim().ifEmpty { "Logged in Event Tracker" }
+        return Intent(Intent.ACTION_INSERT).apply {
+            data = CalendarContract.Events.CONTENT_URI
+            putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, beginMillis)
+            putExtra(CalendarContract.EXTRA_EVENT_END_TIME, endMillis)
+            putExtra(CalendarContract.Events.TITLE, type.name)
+            putExtra(CalendarContract.Events.DESCRIPTION, description)
+        }
+    }
+
+    fun openAddEvent(
+        context: Context,
+        type: EventType,
+        event: Event,
+    ): Boolean {
+        val intent = buildAddEventIntent(type, event)
+        if (context !is Activity) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching { context.startActivity(intent) }.isSuccess
+    }
 
     fun buildScheduleNextIntent(
         type: EventType,
