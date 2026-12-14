@@ -440,7 +440,7 @@ fun EventEditor(
                             if (showNoteDateChip) {
                                 val noteTime = detectedNoteDate!!.epochSeconds
                                 AssistChip(
-                                    onClick = { dateTime = Fmt.local(noteTime) },
+                                    onClick = { dateTime = Fmt.local(noteTime).withSecond(0) },
                                     label = {
                                         Text(
                                             "Set to ${Fmt.dateTime(noteTime)}",
@@ -460,8 +460,8 @@ fun EventEditor(
                             else -> "Open Google Calendar after saving"
                         }
                         val tasksSubtitle = when {
-                            initial.googleTaskId != null -> "Date synced · time in title · app alerts on time"
-                            tasksSyncEnabled -> "Date synced · time in title · app alerts on time"
+                            tasksSyncEnabled || initial.googleTaskId != null ->
+                                "Google API sets date only (no Tasks alert) · app alerts on time"
                             else -> "Enable Google Tasks sync in Settings"
                         }
                         Surface(
@@ -768,7 +768,7 @@ fun EventEditor(
     }
 
     if (pickDate) {
-        DatePickDialog(dateTime.toLocalDate(), onPicked = { d -> dateTime = dateTime.with(d) }, onDismiss = { pickDate = false })
+        DatePickDialog(dateTime.toLocalDate(), onPicked = { d -> dateTime = dateTime.with(d).withSecond(0) }, onDismiss = { pickDate = false })
     }
     if (pickTime) {
         TimePickDialog(dateTime.hour, dateTime.minute, onPicked = { h, m -> dateTime = dateTime.withHour(h).withMinute(m).withSecond(0) }, onDismiss = { pickTime = false })

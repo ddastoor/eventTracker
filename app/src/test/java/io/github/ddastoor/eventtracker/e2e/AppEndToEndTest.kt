@@ -786,6 +786,7 @@ class AppEndToEndTest {
         assertEquals(20, localDt.dayOfMonth)
         assertEquals(16, localDt.hour)
         assertEquals(30, localDt.minute)
+        assertEquals(0, localDt.second)
         assertNotNull("Expected expiry timestamp after tapping +1y chip", savedDentist.expiresAt)
     }
 
@@ -885,11 +886,13 @@ class AppEndToEndTest {
         val postponedDate = futureDate.plusDays(4)
         val initialTs = futureDate.atTime(11, 30, 0).atZone(zone).toEpochSecond()
         val expectedPostponedTs = postponedDate.atTime(11, 30, 0).atZone(zone).toEpochSecond()
+        val unlinkedTsWithTrailingSeconds = futureDate.atTime(12, 30, 47).atZone(zone).toEpochSecond()
+        val expectedZeroedUnlinkedTs = futureDate.atTime(12, 30, 0).atZone(zone).toEpochSecond()
 
         val dentist = EventType("dentist", "Dentist", 0xFF7B4FC9, "🦷", true, 100)
         val unlinkedFuture = Event(
             id = "e_future_unlinked",
-            timestamp = initialTs + 3600L,
+            timestamp = unlinkedTsWithTrailingSeconds,
             typeId = "dentist",
             note = "Routine cleaning",
         )
@@ -904,8 +907,9 @@ class AppEndToEndTest {
         seedAndSync(types = listOf(dentist), events = listOf(unlinkedFuture, syncedEvent))
         launchAppRoot()
 
-        // 1. Open EventsScreen: first event is unlinkedFuture; open Editor and verify both toggles
-        //    appear for future date and hide when switching back to "Now".
+        // 1. Open EventsScreen: first event is unlinkedFuture (with :47 trailing seconds).
+        //    Verify DatePickDialog zeroes :seconds (:47 -> :00) even without opening TimePickDialog,
+        //    and verify both toggles appear for future date and hide when switching back to "Now".
         compose.onNodeWithText("Events").performClick()
         compose.waitForIdle()
         compose.onNodeWithText("1 / 2").assertIsDisplayed()
@@ -913,7 +917,28 @@ class AppEndToEndTest {
         compose.waitForIdle()
         compose.onNodeWithText("Also add to Calendar").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("Also add to Google Tasks").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Enable Google Tasks sync in Settings").performScrollTo().assertIsDisplayed()
 
+        // Confirming DatePickDialog zeroes trailing :47 seconds down to :00
+        compose.onNodeWithText(io.github.ddastoor.eventtracker.ui.Fmt.date(futureDate))
+            .performScrollTo()
+            .performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("OK").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Save").performClick()
+        compose.waitUntil(5_000) {
+            app.container.repository.snapshot.value.events.single { it.id == "e_future_unlinked" }.timestamp ==
+                expectedZeroedUnlinkedTs
+        }
+        assertEquals(
+            0L,
+            app.container.repository.snapshot.value.events.single { it.id == "e_future_unlinked" }.timestamp % 60L,
+        )
+
+        // Re-open Editor to verify toggles hide when switching to "Now"
+        compose.onNodeWithContentDescription("Edit event").performClick()
+        compose.waitForIdle()
         compose.onNodeWithText("Now").performScrollTo().performClick()
         compose.waitForIdle()
         assertTrue(compose.onAllNodesWithText("Also add to Calendar").fetchSemanticsNodes().isEmpty())
@@ -922,7 +947,7 @@ class AppEndToEndTest {
         compose.waitForIdle()
 
         // 2. Navigate to the linked event -> verify both 2-way synced badges appear in DetailPane
-        //    and EventEditor shows the updated clear Google Tasks subtitle.
+        //    and EventEditor shows the updated clear Google Tasks API limitation subtitle.
         compose.onNodeWithContentDescription("Next (older) event").performClick()
         compose.waitForIdle()
         compose.onNodeWithText("2 / 2").assertIsDisplayed()
@@ -931,7 +956,9 @@ class AppEndToEndTest {
 
         compose.onNodeWithContentDescription("Edit event").performClick()
         compose.waitForIdle()
-        compose.onNodeWithText("Date synced · time in title · app alerts on time").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Google API sets date only (no Tasks alert) · app alerts on time")
+            .performScrollTo()
+            .assertIsDisplayed()
         compose.onNodeWithContentDescription("Cancel").performClick()
         compose.waitForIdle()
 
@@ -945,8 +972,8 @@ class AppEndToEndTest {
         compose.onNodeWithText("Close").performClick()
         compose.waitForIdle()
 
-        // 4. Full postponement reconciliation via MockWebServer-backed GoogleTasksApi ->
-        //    updates timestamp in Repository and syncs to FakeGoogle Events tab (cols M & N intact!).
+        // 4. Full 1-tap "Open Tasks" handoff snackbar + postponement reconciliation via
+        //    MockWebServer-backed GoogleTasksApi -> updates timestamp in Repository and syncs to FakeGoogle.
         val mockServer = okhttp3.mockwebserver.MockWebServer().apply { start() }
         try {
             val baseUrl = mockServer.url("/tasks/v1").toString().trimEnd('/')
@@ -956,7 +983,44 @@ class AppEndToEndTest {
             )
             app.container.setTasksSyncEnabled(true)
 
+            // Save unlinkedFuture with "Also add to Google Tasks" toggled ON -> verify snackbar & Open Tasks handoff
+            mockServer.enqueue(
+                okhttp3.mockwebserver.MockResponse().setBody(
+                    """{"id":"gtask_new_99","title":"Dentist","due":"${futureDate}T00:00:00.000Z","status":"needsAction","webViewLink":"https://tasks.google.com/task/gtask_new_99"}""",
+                ),
+            )
+            compose.onNodeWithContentDescription("Previous (newer) event").performClick()
+            compose.waitForIdle()
+            compose.onNodeWithText("1 / 2").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Edit event").performClick()
+            compose.waitForIdle()
+            compose.onNodeWithText("Google API sets date only (no Tasks alert) · app alerts on time")
+                .performScrollTo()
+                .assertIsDisplayed()
+            compose.onNodeWithText("Also add to Google Tasks").performScrollTo().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithText("Save").performClick()
+
+            compose.waitUntil(5_000) {
+                compose.onAllNodesWithText("Saved to Tasks (date-only per Google API)").fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText("Saved to Tasks (date-only per Google API)").assertIsDisplayed()
+            compose.onNodeWithText("Open Tasks").assertIsDisplayed().performClick()
+            compose.waitForIdle()
+
+            val tasksIntent = Shadows.shadowOf(app).nextStartedActivity
+            assertNotNull("Expected Open Tasks handoff intent to be started", tasksIntent)
+            assertEquals(Intent.ACTION_VIEW, tasksIntent!!.action)
+            assertEquals(Uri.parse("https://tasks.google.com/task/gtask_new_99"), tasksIntent.data)
+            assertEquals("com.google.android.apps.tasks", tasksIntent.`package`)
+
             val postponedDueIso = "${postponedDate}T00:00:00.000Z"
+            // pullExternalScheduleChanges iterates events in snapshot order: e_future_unlinked (same date), then e_synced_both (postponed)
+            mockServer.enqueue(
+                okhttp3.mockwebserver.MockResponse().setBody(
+                    """{"id":"gtask_new_99","title":"Dentist","due":"${futureDate}T00:00:00.000Z","status":"needsAction"}""",
+                ),
+            )
             mockServer.enqueue(
                 okhttp3.mockwebserver.MockResponse().setBody(
                     """{"id":"gtask_777","title":"Dentist","notes":"Crown follow-up","due":"$postponedDueIso","status":"needsAction"}""",

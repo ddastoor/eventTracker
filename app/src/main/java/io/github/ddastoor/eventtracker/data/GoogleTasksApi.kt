@@ -1,5 +1,9 @@
 package io.github.ddastoor.eventtracker.data
 
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import androidx.core.net.toUri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -27,6 +31,7 @@ data class RemoteTask(
     val due: String? = null,
     val status: String? = null,
     val deleted: Boolean = false,
+    val webViewLink: String? = null,
 )
 
 /**
@@ -138,6 +143,37 @@ class GoogleTasksApi(
 
     companion object {
         const val DEFAULT_BASE_URL = "https://tasks.googleapis.com/tasks/v1"
+        const val GOOGLE_TASKS_PACKAGE = "com.google.android.apps.tasks"
+        const val DEFAULT_WEB_URL = "https://tasks.google.com/"
         private val JSON = "application/json; charset=utf-8".toMediaType()
+
+        /**
+         * Opens the synced task (or Google Tasks home) in the native Google Tasks app when
+         * installed, falling back to a browser view of [webViewLink] or [DEFAULT_WEB_URL].
+         */
+        fun openGoogleTasksApp(context: Context, webViewLink: String? = null): Boolean {
+            fun launch(intent: Intent): Boolean {
+                if (context !is Activity) {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                return runCatching { context.startActivity(intent) }.isSuccess
+            }
+
+            val cleanLink = webViewLink?.trim()?.takeIf { it.isNotEmpty() }
+            if (cleanLink != null) {
+                val deepIntent = Intent(Intent.ACTION_VIEW, cleanLink.toUri()).apply {
+                    setPackage(GOOGLE_TASKS_PACKAGE)
+                }
+                if (launch(deepIntent)) return true
+            }
+
+            val launchIntent = runCatching {
+                context.packageManager.getLaunchIntentForPackage(GOOGLE_TASKS_PACKAGE)
+            }.getOrNull()
+            if (launchIntent != null && launch(launchIntent)) return true
+
+            val fallbackUrl = cleanLink ?: DEFAULT_WEB_URL
+            return launch(Intent(Intent.ACTION_VIEW, fallbackUrl.toUri()))
+        }
     }
 }

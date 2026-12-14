@@ -23,6 +23,13 @@ object FutureEventAlertScheduler {
     private const val MAX_SCHEDULED_EVENTS = 20
     private const val MIN_FUTURE_LEAD_SECONDS = 5L
 
+    /** Returns true when this device currently allows scheduling exact-second alarms. */
+    fun canScheduleExact(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+        val alarmManager = context.applicationContext.getSystemService(AlarmManager::class.java) ?: return false
+        return alarmManager.canScheduleExactAlarms()
+    }
+
     /** Synchronizes scheduled alarms with the next [MAX_SCHEDULED_EVENTS] future events in [snapshot]. */
     fun syncAll(
         context: Context,

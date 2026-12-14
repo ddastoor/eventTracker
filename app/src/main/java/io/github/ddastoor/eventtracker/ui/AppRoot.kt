@@ -83,6 +83,7 @@ import io.github.ddastoor.eventtracker.BuildConfig
 import io.github.ddastoor.eventtracker.auth.GoogleAuth
 import io.github.ddastoor.eventtracker.data.Event
 import io.github.ddastoor.eventtracker.data.EventType
+import io.github.ddastoor.eventtracker.data.GoogleTasksApi
 import io.github.ddastoor.eventtracker.data.SyncStatus
 import io.github.ddastoor.eventtracker.data.Workspace
 import io.github.ddastoor.eventtracker.data.newId
@@ -486,6 +487,19 @@ fun MainScreen(
                                 message = "Enable 2-way Google Tasks sync in Settings to sync tasks",
                                 duration = SnackbarDuration.Long,
                             )
+                        }
+                        outcome.syncedToGoogleTasks && CalendarHelper.isFutureEvent(outcome.event.timestamp) -> {
+                            futureCalendarSnackbarJob = scope.launch {
+                                snackbar.currentSnackbarData?.dismiss()
+                                val r = snackbar.showSnackbar(
+                                    message = "Saved to Tasks (date-only per Google API)",
+                                    actionLabel = "Open Tasks",
+                                    duration = SnackbarDuration.Long,
+                                )
+                                if (r == SnackbarResult.ActionPerformed) {
+                                    GoogleTasksApi.openGoogleTasksApp(ctx, outcome.syncedGoogleTaskLink)
+                                }
+                            }
                         }
                         outcome.calendarSynced && outcome.tasksSynced -> {
                             snackbar.currentSnackbarData?.dismiss()
