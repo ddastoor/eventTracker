@@ -450,15 +450,24 @@ private fun DetailPane(
                         modifier = Modifier.padding(horizontal = 6.dp),
                     )
                 }
+                val isFuture = event != null && CalendarHelper.isFutureEvent(event.timestamp)
                 IconButton(
                     onClick = {
                         if (event != null && type != null) {
-                            val opened = CalendarHelper.openScheduleNext(
-                                context = ctx,
-                                type = type,
-                                events = snapshot.events,
-                                extraNote = event.note,
-                            )
+                            val opened = if (isFuture) {
+                                CalendarHelper.openAddEvent(
+                                    context = ctx,
+                                    type = type,
+                                    event = event,
+                                )
+                            } else {
+                                CalendarHelper.openScheduleNext(
+                                    context = ctx,
+                                    type = type,
+                                    events = snapshot.events,
+                                    extraNote = event.note,
+                                )
+                            }
                             if (!opened) {
                                 Toast.makeText(ctx, "No calendar app available", Toast.LENGTH_SHORT).show()
                             }
@@ -466,7 +475,10 @@ private fun DetailPane(
                     },
                     enabled = event != null && type != null,
                 ) {
-                    Icon(Icons.Outlined.CalendarEventIcon, "Schedule next in Google Calendar")
+                    Icon(
+                        Icons.Outlined.CalendarEventIcon,
+                        if (isFuture) "Add event to Google Calendar" else "Schedule next in Google Calendar",
+                    )
                 }
                 IconButton(onClick = onEdit, enabled = event != null) { Icon(Icons.Filled.Edit, "Edit event") }
                 IconButton(onClick = onDelete, enabled = event != null) { Icon(Icons.Filled.Delete, "Delete event") }

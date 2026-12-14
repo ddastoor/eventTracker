@@ -25,6 +25,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AttachFile
@@ -33,6 +35,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.outlined.DocumentScanner
+import androidx.compose.material.icons.outlined.Event as CalendarEventIcon
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
@@ -46,6 +49,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -59,6 +64,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -72,6 +78,7 @@ import io.github.ddastoor.eventtracker.data.Event
 import io.github.ddastoor.eventtracker.data.EventType
 import io.github.ddastoor.eventtracker.data.newId
 import io.github.ddastoor.eventtracker.data.nowEpochSeconds
+import io.github.ddastoor.eventtracker.integrations.CalendarHelper
 import io.github.ddastoor.eventtracker.stats.DueCalculator
 import kotlinx.coroutines.launch
 import java.io.File
@@ -117,11 +124,15 @@ fun EventEditor(
     onSave: (Event) -> Unit,
     onDelete: (String) -> Unit,
     allEvents: List<Event> = emptyList(),
+    onAddToCalendar: ((Event, EventType) -> Unit)? = null,
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var typeId by remember { mutableStateOf(initial.typeId ?: types.singleOrNull()?.id) }
     var dateTime by remember { mutableStateOf(Fmt.local(initial.timestamp)) }
+    val timestamp = Fmt.toEpoch(dateTime)
+    val isFuture = CalendarHelper.isFutureEvent(timestamp)
+    var addToCalendar by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf(initial.note) }
     var lastAutoTemplate by remember { mutableStateOf("") }
     var attachment by remember { mutableStateOf(initial.attachment) }
@@ -131,6 +142,10 @@ fun EventEditor(
     var pickTime by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var photoTarget by remember { mutableStateOf<Pair<Attachment, File>?>(null) }
+
+    LaunchedEffect(isFuture) {
+        if (!isFuture && addToCalendar) addToCalendar = false
+    }
 
     val lastNote = remember(allEvents, typeId) {
         typeId?.let { DueCalculator.lastNoteForType(allEvents, it) }
@@ -214,16 +229,24 @@ fun EventEditor(
                         TextButton(
                             enabled = typeId != null && !importing,
                             onClick = {
-                                onSave(
-                                    Event(
-                                        id = initial.id ?: newId(),
-                                        timestamp = Fmt.toEpoch(dateTime),
-                                        typeId = typeId!!,
-                                        note = note.trim(),
-                                        attachment = attachment,
-                                        shard = initial.shard,
-                                    ),
+                                val savedEvent = Event(
+                                    id = initial.id ?: newId(),
+                                    timestamp = timestamp,
+                                    typeId = typeId!!,
+                                    note = note.trim(),
+                                    attachment = attachment,
+                                    shard = initial.shard,
                                 )
+                                val selectedType = types.firstOrNull { it.id == savedEvent.typeId }
+                                val shouldAddToCalendar = isFuture && addToCalendar && selectedType != null
+                                onSave(savedEvent)
+                                if (shouldAddToCalendar) {
+                                    if (onAddToCalendar != null) {
+                                        onAddToCalendar(savedEvent, selectedType)
+                                    } else if (!CalendarHelper.openAddEvent(ctx, selectedType, savedEvent)) {
+                                        Toast.makeText(ctx, "No calendar app available", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
                             },
                         ) { Text("Save") }
                     },
@@ -301,7 +324,52 @@ fun EventEditor(
                         }
                         OutlinedButton(onClick = { pickTime = true }) {
                             Icon(Icons.Filled.Schedule, null, Modifier.size(18.dp))
-                            Text(Fmt.time(Fmt.toEpoch(dateTime)), Modifier.padding(start = 6.dp))
+                            Text(Fmt.time(timestamp), Modifier.padding(start = 6.dp))
+                        }
+                    }
+
+                    if (isFuture) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            tonalElevation = 1.dp,
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .toggleable(
+                                        value = addToCalendar,
+                                        role = Role.Switch,
+                                        onValueChange = { addToCalendar = it },
+                                    )
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.CalendarEventIcon,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Also add to Calendar",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    )
+                                    Text(
+                                        text = "Open Google Calendar after saving",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = addToCalendar,
+                                    onCheckedChange = null,
+                                )
+                            }
                         }
                     }
 
