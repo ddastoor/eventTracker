@@ -921,12 +921,19 @@ class AppEndToEndTest {
         compose.onNodeWithContentDescription("Cancel").performClick()
         compose.waitForIdle()
 
-        // 2. Navigate to the linked event -> verify both 2-way synced badges appear in DetailPane.
+        // 2. Navigate to the linked event -> verify both 2-way synced badges appear in DetailPane
+        //    and EventEditor shows the updated clear Google Tasks subtitle.
         compose.onNodeWithContentDescription("Next (older) event").performClick()
         compose.waitForIdle()
         compose.onNodeWithText("2 / 2").assertIsDisplayed()
         compose.onNodeWithText("Calendar 2-way synced").assertIsDisplayed()
         compose.onNodeWithText("Tasks 2-way synced").assertIsDisplayed()
+
+        compose.onNodeWithContentDescription("Edit event").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Date synced · time in title · app alerts on time").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithContentDescription("Cancel").performClick()
+        compose.waitForIdle()
 
         // 3. Open SettingsDialog -> verify both 2-way sync switches & Enable Tasks API button.
         compose.onNodeWithContentDescription("Settings").performClick()

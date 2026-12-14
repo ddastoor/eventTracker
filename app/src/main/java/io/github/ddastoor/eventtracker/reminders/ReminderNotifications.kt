@@ -20,10 +20,17 @@ import io.github.ddastoor.eventtracker.stats.DueState
 import io.github.ddastoor.eventtracker.stats.DueStatus
 import io.github.ddastoor.eventtracker.stats.ExpiryState
 import io.github.ddastoor.eventtracker.stats.ExpiryStatus
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 object ReminderNotifications {
     const val CHANNEL_REMINDERS = "reminders"
     const val CHANNEL_QUICK_LOG = "quick_log"
+    const val CHANNEL_UPCOMING = "upcoming_events"
+
+    private val alertTimeFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("h:mm a", Locale.US)
 
     fun ensureChannels(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
@@ -42,8 +49,16 @@ object ReminderNotifications {
             description = "Silent confirmation with Undo after quick-logging an event"
             setShowBadge(false)
         }
+        val upcomingChannel = NotificationChannel(
+            CHANNEL_UPCOMING,
+            "Upcoming event alerts",
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = "Exact-time alerts for scheduled future events"
+        }
         manager.createNotificationChannel(remindersChannel)
         manager.createNotificationChannel(quickLogChannel)
+        manager.createNotificationChannel(upcomingChannel)
     }
 
     fun canNotify(context: Context): Boolean {
@@ -211,6 +226,84 @@ object ReminderNotifications {
         }
     }
 
+    @SuppressLint("MissingPermission")
+    fun showUpcomingEventAlert(context: Context, type: EventType, event: Event) {
+        if (!canNotify(context)) return
+        ensureChannels(context)
+
+        val notificationId = upcomingNotificationId(event.id)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPending = PendingIntent.getActivity(
+            context,
+            notificationId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val doneIntent = Intent(context, FutureEventAlertReceiver::class.java).apply {
+            action = FutureEventAlertReceiver.ACTION_DISMISS_FUTURE_ALERT
+            putExtra(FutureEventAlertReceiver.EXTRA_NOTIFICATION_ID, notificationId)
+        }
+        val donePending = PendingIntent.getBroadcast(
+            context,
+            notificationId + 1,
+            doneIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val snoozeIntent = Intent(context, FutureEventAlertReceiver::class.java).apply {
+            action = FutureEventAlertReceiver.ACTION_POSTPONE_FUTURE_EVENT
+            putExtra(FutureEventAlertReceiver.EXTRA_EVENT_ID, event.id)
+            putExtra(FutureEventAlertReceiver.EXTRA_DELAY_SECONDS, FutureEventAlertReceiver.DELAY_ONE_HOUR_SECONDS)
+            putExtra(FutureEventAlertReceiver.EXTRA_NOTIFICATION_ID, notificationId)
+        }
+        val snoozePending = PendingIntent.getBroadcast(
+            context,
+            notificationId + 2,
+            snoozeIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val postponeIntent = Intent(context, FutureEventAlertReceiver::class.java).apply {
+            action = FutureEventAlertReceiver.ACTION_POSTPONE_FUTURE_EVENT
+            putExtra(FutureEventAlertReceiver.EXTRA_EVENT_ID, event.id)
+            putExtra(FutureEventAlertReceiver.EXTRA_DELAY_SECONDS, FutureEventAlertReceiver.DELAY_ONE_DAY_SECONDS)
+            putExtra(FutureEventAlertReceiver.EXTRA_NOTIFICATION_ID, notificationId)
+        }
+        val postponePending = PendingIntent.getBroadcast(
+            context,
+            notificationId + 3,
+            postponeIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val formattedTime = Instant.ofEpochSecond(event.timestamp)
+            .atZone(ZoneId.systemDefault())
+            .format(alertTimeFormatter)
+        val title = "${type.emoji.ifBlank { "⏰" }} ${type.name} · $formattedTime"
+        val body = event.note.ifBlank { "Scheduled for now" }
+
+        val notification = NotificationCompat.Builder(context, CHANNEL_UPCOMING)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setContentIntent(openPending)
+            .setAutoCancel(true)
+            .addAction(0, "Done", donePending)
+            .addAction(0, "Snooze 1h", snoozePending)
+            .addAction(0, "Postpone 1d", postponePending)
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(context).notify(notificationId, notification)
+        }
+    }
+
     fun cancel(context: Context, notificationId: Int) {
         if (notificationId < 0) return
         runCatching {
@@ -223,6 +316,8 @@ object ReminderNotifications {
     private fun expiryNotificationId(eventId: String): Int = 30_000 + (eventId.hashCode() and 0x7FFF)
 
     private fun quickLogNotificationId(eventId: String): Int = 50_000 + (eventId.hashCode() and 0x7FFF)
+
+    private fun upcomingNotificationId(eventId: String): Int = 70_000 + (eventId.hashCode() and 0x7FFF)
 
     private fun formatTypeLabel(type: EventType): String =
         if (type.emoji.isNotBlank()) "${type.emoji} ${type.name}" else type.name

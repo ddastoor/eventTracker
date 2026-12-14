@@ -460,8 +460,8 @@ fun EventEditor(
                             else -> "Open Google Calendar after saving"
                         }
                         val tasksSubtitle = when {
-                            initial.googleTaskId != null -> "2-way sync linked with Google Tasks"
-                            tasksSyncEnabled -> "2-way sync — due date changes update here"
+                            initial.googleTaskId != null -> "Date synced · time in title · app alerts on time"
+                            tasksSyncEnabled -> "Date synced · time in title · app alerts on time"
                             else -> "Enable Google Tasks sync in Settings"
                         }
                         Surface(

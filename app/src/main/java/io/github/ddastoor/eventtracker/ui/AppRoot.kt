@@ -153,12 +153,32 @@ fun MainScreen(
     var typeDraft by remember { mutableStateOf<EventType?>(null) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var authError by remember { mutableStateOf<String?>(null) }
+    var askedFutureNotifPermission by rememberSaveable { mutableStateOf(false) }
 
     val ctx = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     var futureCalendarSnackbarJob by remember { mutableStateOf<Job?>(null) }
     val reconnect = rememberGoogleAuthorizer(vm) { authError = it }
+    val requestFutureAlertNotificationPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { /* Exact-time future-event alerts will show automatically once notifications are allowed. */ }
+
+    fun requestNotificationPermissionForFutureEventIfNeeded(event: Event) {
+        if (askedFutureNotifPermission) return
+        if (!CalendarHelper.isFutureEvent(event.timestamp)) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val granted = ContextCompat.checkSelfPermission(
+            ctx,
+            Manifest.permission.POST_NOTIFICATIONS,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            askedFutureNotifPermission = true
+            runCatching {
+                requestFutureAlertNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
 
     fun newType() {
         typeDraft = EventType(id = "", name = "", color = EventType.DEFAULT_COLORS[snapshot.types.size % EventType.DEFAULT_COLORS.size])
@@ -421,6 +441,7 @@ fun MainScreen(
             onDismiss = { eventDraft = null },
             onSave = { event ->
                 vm.saveEvent(event)
+                requestNotificationPermissionForFutureEventIfNeeded(event)
                 selectedEventId = event.id
                 eventDraft = null
             },
@@ -448,6 +469,8 @@ fun MainScreen(
                         if (!CalendarHelper.openAddEvent(ctx, type, outcome.event)) {
                             Toast.makeText(ctx, "No calendar app available", Toast.LENGTH_SHORT).show()
                         }
+                    } else {
+                        requestNotificationPermissionForFutureEventIfNeeded(outcome.event)
                     }
                     when {
                         outcome.tasksError != null -> {
