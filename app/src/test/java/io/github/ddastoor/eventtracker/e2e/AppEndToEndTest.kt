@@ -877,4 +877,105 @@ class AppEndToEndTest {
         compose.onNodeWithText("Join sheet").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("Close").performClick()
     }
+
+    @Test
+    fun journey13_twoWayCalendarAndTasksSyncUI_andPostponementReconciliation() {
+        val zone = ZoneId.systemDefault()
+        val futureDate = LocalDate.now(zone).plusDays(2)
+        val postponedDate = futureDate.plusDays(4)
+        val initialTs = futureDate.atTime(11, 30, 0).atZone(zone).toEpochSecond()
+        val expectedPostponedTs = postponedDate.atTime(11, 30, 0).atZone(zone).toEpochSecond()
+
+        val dentist = EventType("dentist", "Dentist", 0xFF7B4FC9, "🦷", true, 100)
+        val unlinkedFuture = Event(
+            id = "e_future_unlinked",
+            timestamp = initialTs + 3600L,
+            typeId = "dentist",
+            note = "Routine cleaning",
+        )
+        val syncedEvent = Event(
+            id = "e_synced_both",
+            timestamp = initialTs,
+            typeId = "dentist",
+            note = "Crown follow-up",
+            calendarEventId = 77701L,
+            googleTaskId = "gtask_777",
+        )
+        seedAndSync(types = listOf(dentist), events = listOf(unlinkedFuture, syncedEvent))
+        launchAppRoot()
+
+        // 1. Open EventsScreen: first event is unlinkedFuture; open Editor and verify both toggles
+        //    appear for future date and hide when switching back to "Now".
+        compose.onNodeWithText("Events").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("1 / 2").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Edit event").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Also add to Calendar").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Also add to Google Tasks").performScrollTo().assertIsDisplayed()
+
+        compose.onNodeWithText("Now").performScrollTo().performClick()
+        compose.waitForIdle()
+        assertTrue(compose.onAllNodesWithText("Also add to Calendar").fetchSemanticsNodes().isEmpty())
+        assertTrue(compose.onAllNodesWithText("Also add to Google Tasks").fetchSemanticsNodes().isEmpty())
+        compose.onNodeWithContentDescription("Cancel").performClick()
+        compose.waitForIdle()
+
+        // 2. Navigate to the linked event -> verify both 2-way synced badges appear in DetailPane.
+        compose.onNodeWithContentDescription("Next (older) event").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("2 / 2").assertIsDisplayed()
+        compose.onNodeWithText("Calendar 2-way synced").assertIsDisplayed()
+        compose.onNodeWithText("Tasks 2-way synced").assertIsDisplayed()
+
+        // 3. Open SettingsDialog -> verify both 2-way sync switches & Enable Tasks API button.
+        compose.onNodeWithContentDescription("Settings").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("2-way Calendar & Tasks sync").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("2-way Google Calendar sync").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("2-way Google Tasks sync").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Enable Tasks API").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Close").performClick()
+        compose.waitForIdle()
+
+        // 4. Full postponement reconciliation via MockWebServer-backed GoogleTasksApi ->
+        //    updates timestamp in Repository and syncs to FakeGoogle Events tab (cols M & N intact!).
+        val mockServer = okhttp3.mockwebserver.MockWebServer().apply { start() }
+        try {
+            val baseUrl = mockServer.url("/tasks/v1").toString().trimEnd('/')
+            app.container.tasksApi = io.github.ddastoor.eventtracker.data.GoogleTasksApi(
+                tokenProvider = { "mock-tasks-token" },
+                baseUrl = baseUrl,
+            )
+            app.container.setTasksSyncEnabled(true)
+
+            val postponedDueIso = "${postponedDate}T00:00:00.000Z"
+            mockServer.enqueue(
+                okhttp3.mockwebserver.MockResponse().setBody(
+                    """{"id":"gtask_777","title":"Dentist","notes":"Crown follow-up","due":"$postponedDueIso","status":"needsAction"}""",
+                ),
+            )
+
+            val updatedCount = runBlocking {
+                val count = app.container.pullExternalScheduleChanges()
+                app.container.repository.syncNow()
+                count
+            }
+            assertEquals(1, updatedCount)
+
+            val updatedLocal = app.container.repository.snapshot.value.events.single { it.id == "e_synced_both" }
+            assertEquals(expectedPostponedTs, updatedLocal.timestamp)
+            assertEquals(77701L, updatedLocal.calendarEventId)
+            assertEquals("gtask_777", updatedLocal.googleTaskId)
+
+            val sheetRows = app.google.dump(app.mainSpreadsheetId(), SheetSchema.EVENTS_SHEET)
+            assertEquals(SheetSchema.EVENT_HEADERS, sheetRows.first())
+            val syncedRow = sheetRows.drop(1).single { it[0] == "e_synced_both" }
+            assertEquals(expectedPostponedTs.toString(), syncedRow[1])
+            assertEquals("77701", syncedRow[12])
+            assertEquals("gtask_777", syncedRow[13])
+        } finally {
+            mockServer.shutdown()
+        }
+    }
 }

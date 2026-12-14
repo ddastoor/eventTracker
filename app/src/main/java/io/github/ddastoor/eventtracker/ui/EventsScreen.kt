@@ -42,6 +42,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Event as CalendarEventIcon
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.StarBorder
+import androidx.compose.material.icons.outlined.TaskAlt
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -668,7 +669,9 @@ private fun DetailPane(
             }
             val eventBadges: @Composable () -> Unit = {
                 val expiresAt = event.expiresAt
-                if (delta != null || expiresAt != null) {
+                val hasCalendarSync = event.calendarEventId != null
+                val hasTasksSync = event.googleTaskId != null
+                if (delta != null || expiresAt != null || hasCalendarSync || hasTasksSync) {
                     FlowRow(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -687,6 +690,48 @@ private fun DetailPane(
                                     fontWeight = FontWeight.Medium,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                                 )
+                            }
+                        }
+                        if (hasCalendarSync) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(Icons.Outlined.CalendarEventIcon, null, Modifier.size(14.dp))
+                                    Text(
+                                        text = "Calendar 2-way synced",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                        if (hasTasksSync) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(Icons.Outlined.TaskAlt, null, Modifier.size(14.dp))
+                                    Text(
+                                        text = "Tasks 2-way synced",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
                         if (expiresAt != null) {
@@ -763,7 +808,7 @@ private fun DetailPane(
                 }
             }
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-                val compactThreshold = if (delta != null || event.expiresAt != null) 280.dp else 240.dp
+                val compactThreshold = if (delta != null || event.expiresAt != null || event.calendarEventId != null || event.googleTaskId != null) 280.dp else 240.dp
                 when {
                     att == null -> {
                         val scrollState = rememberScrollState()

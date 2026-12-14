@@ -36,7 +36,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        // Pull changes made elsewhere (e.g. edits in Google Sheets) whenever the app is opened.
-        (application as EventTrackerApp).container.repository.requestSync()
+        // Pull changes made elsewhere (Google Sheets, Calendar, Tasks) whenever the app is opened.
+        val container = (application as EventTrackerApp).container
+        container.repository.requestSync()
+        container.requestExternalSchedulePull()
     }
 }

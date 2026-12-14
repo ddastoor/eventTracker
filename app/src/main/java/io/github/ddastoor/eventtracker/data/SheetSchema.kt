@@ -11,7 +11,7 @@ import kotlinx.serialization.json.contentOrNull
  * Layout of the two tables in the Google Sheet and conversion between rows and models.
  *
  * EventTypes: id | name | color | emoji | preset | createdAt | reminderDays | noteTemplate | cooldownMinutes | defaultUnit
- * Events:     id | timestamp | typeId | note | fileLink | fileId | fileName | fileMimeType | expiresAt | starred | value | unit
+ * Events:     id | timestamp | typeId | note | fileLink | fileId | fileName | fileMimeType | expiresAt | starred | value | unit | calendarEventId | googleTaskId
  * Shards:     seq | spreadsheetId | link | createdAt     (index of the spreadsheets holding Events)
  */
 object SheetSchema {
@@ -25,14 +25,14 @@ object SheetSchema {
     )
     val EVENT_HEADERS = listOf(
         "id", "timestamp", "typeId", "note", "fileLink", "fileId", "fileName", "fileMimeType",
-        "expiresAt", "starred", "value", "unit",
+        "expiresAt", "starred", "value", "unit", "calendarEventId", "googleTaskId",
     )
 
     val SHARD_HEADERS = listOf("seq", "spreadsheetId", "link", "createdAt")
 
     const val TYPES_LAST_COL = "J"
     const val SHARDS_LAST_COL = "D"
-    const val EVENTS_LAST_COL = "L"
+    const val EVENTS_LAST_COL = "N"
     /** Column letters used for targeted reads. */
     const val EVENTS_TYPE_COL = "C"
     const val EVENTS_FILE_ID_COL = "F"
@@ -65,6 +65,8 @@ object SheetSchema {
             JsonPrimitive(if (e.isStarred) "true" else ""),
             e.numericValue?.let { JsonPrimitive(it) } ?: JsonPrimitive(""),
             JsonPrimitive(e.valueUnit),
+            e.calendarEventId?.let { JsonPrimitive(it) } ?: JsonPrimitive(""),
+            JsonPrimitive(e.googleTaskId ?: ""),
         )
     }
 
@@ -112,6 +114,8 @@ object SheetSchema {
         val isStarred = row.bool(9) ?: false
         val numericValue = row.str(10).trim().toDoubleOrNull()
         val valueUnit = row.str(11).trim()
+        val calendarEventId = row.long(12)?.takeIf { it > 0 }
+        val googleTaskId = row.str(13).trim().ifBlank { null }
         return Event(
             id = id,
             timestamp = ts,
@@ -123,6 +127,8 @@ object SheetSchema {
             isStarred = isStarred,
             numericValue = numericValue,
             valueUnit = valueUnit,
+            calendarEventId = calendarEventId,
+            googleTaskId = googleTaskId,
         )
     }
 

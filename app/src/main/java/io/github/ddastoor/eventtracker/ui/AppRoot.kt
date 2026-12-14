@@ -1,6 +1,7 @@
 package io.github.ddastoor.eventtracker.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -8,6 +9,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -78,6 +80,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.ddastoor.eventtracker.BuildConfig
+import io.github.ddastoor.eventtracker.auth.GoogleAuth
 import io.github.ddastoor.eventtracker.data.Event
 import io.github.ddastoor.eventtracker.data.EventType
 import io.github.ddastoor.eventtracker.data.SyncStatus
@@ -85,6 +88,7 @@ import io.github.ddastoor.eventtracker.data.Workspace
 import io.github.ddastoor.eventtracker.data.newId
 import io.github.ddastoor.eventtracker.data.nowEpochSeconds
 import io.github.ddastoor.eventtracker.integrations.CalendarHelper
+import io.github.ddastoor.eventtracker.integrations.CalendarSyncManager
 import io.github.ddastoor.eventtracker.integrations.DeepLinkParser
 import io.github.ddastoor.eventtracker.integrations.NaturalLanguageParser
 import io.github.ddastoor.eventtracker.integrations.ShareHelper
@@ -136,6 +140,8 @@ fun MainScreen(
     val expiryByEventId by vm.expiryByEventId.collectAsStateWithLifecycle()
     val remindersEnabled by vm.remindersEnabled.collectAsStateWithLifecycle()
     val compressPhotos by vm.compressPhotos.collectAsStateWithLifecycle()
+    val calendarSyncEnabled by vm.calendarSyncEnabled.collectAsStateWithLifecycle()
+    val tasksSyncEnabled by vm.tasksSyncEnabled.collectAsStateWithLifecycle()
     val workspaces by vm.workspaces.collectAsStateWithLifecycle()
     val activeWorkspace by vm.activeWorkspace.collectAsStateWithLifecycle()
     val incomingIntent by incomingIntents.collectAsStateWithLifecycle()
@@ -417,25 +423,6 @@ fun MainScreen(
                 vm.saveEvent(event)
                 selectedEventId = event.id
                 eventDraft = null
-                if (CalendarHelper.isFutureEvent(event.timestamp)) {
-                    val type = snapshot.type(event.typeId)
-                    if (type != null) {
-                        futureCalendarSnackbarJob?.cancel()
-                        futureCalendarSnackbarJob = scope.launch {
-                            snackbar.currentSnackbarData?.dismiss()
-                            val r = snackbar.showSnackbar(
-                                message = "Saved for ${Fmt.dateTime(event.timestamp)}",
-                                actionLabel = "Add to Calendar",
-                                duration = SnackbarDuration.Long,
-                            )
-                            if (r == SnackbarResult.ActionPerformed) {
-                                if (!CalendarHelper.openAddEvent(ctx, type, event)) {
-                                    Toast.makeText(ctx, "No calendar app available", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                        }
-                    }
-                }
             },
             onAddToCalendar = { event, type ->
                 futureCalendarSnackbarJob?.cancel()
@@ -443,6 +430,77 @@ fun MainScreen(
                 snackbar.currentSnackbarData?.dismiss()
                 if (!CalendarHelper.openAddEvent(ctx, type, event)) {
                     Toast.makeText(ctx, "No calendar app available", Toast.LENGTH_SHORT).show()
+                }
+            },
+            calendarSyncEnabled = calendarSyncEnabled,
+            tasksSyncEnabled = tasksSyncEnabled,
+            onSaveWithExternalSync = { event, type, syncCalendar, syncTasks ->
+                selectedEventId = event.id
+                eventDraft = null
+                futureCalendarSnackbarJob?.cancel()
+                futureCalendarSnackbarJob = null
+                if (syncCalendar || syncTasks) {
+                    snackbar.currentSnackbarData?.dismiss()
+                }
+                scope.launch {
+                    val outcome = vm.saveEventWithExternalSync(event, type, syncCalendar, syncTasks)
+                    if (outcome.fallbackCalendarIntent && type != null) {
+                        if (!CalendarHelper.openAddEvent(ctx, type, outcome.event)) {
+                            Toast.makeText(ctx, "No calendar app available", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    when {
+                        outcome.tasksError != null -> {
+                            snackbar.currentSnackbarData?.dismiss()
+                            snackbar.showSnackbar(
+                                message = outcome.tasksError,
+                                duration = SnackbarDuration.Long,
+                            )
+                        }
+                        syncTasks && !tasksSyncEnabled -> {
+                            snackbar.currentSnackbarData?.dismiss()
+                            snackbar.showSnackbar(
+                                message = "Enable 2-way Google Tasks sync in Settings to sync tasks",
+                                duration = SnackbarDuration.Long,
+                            )
+                        }
+                        outcome.calendarSynced && outcome.tasksSynced -> {
+                            snackbar.currentSnackbarData?.dismiss()
+                            snackbar.showSnackbar(
+                                message = "2-way synced with Calendar & Google Tasks",
+                                duration = SnackbarDuration.Short,
+                            )
+                        }
+                        outcome.calendarSynced -> {
+                            snackbar.currentSnackbarData?.dismiss()
+                            snackbar.showSnackbar(
+                                message = "2-way synced with Google Calendar",
+                                duration = SnackbarDuration.Short,
+                            )
+                        }
+                        outcome.tasksSynced -> {
+                            snackbar.currentSnackbarData?.dismiss()
+                            snackbar.showSnackbar(
+                                message = "2-way synced with Google Tasks",
+                                duration = SnackbarDuration.Short,
+                            )
+                        }
+                        !syncCalendar && !syncTasks && CalendarHelper.isFutureEvent(event.timestamp) && type != null -> {
+                            futureCalendarSnackbarJob = scope.launch {
+                                snackbar.currentSnackbarData?.dismiss()
+                                val r = snackbar.showSnackbar(
+                                    message = "Saved for ${Fmt.dateTime(event.timestamp)}",
+                                    actionLabel = "Add to Calendar",
+                                    duration = SnackbarDuration.Long,
+                                )
+                                if (r == SnackbarResult.ActionPerformed) {
+                                    if (!CalendarHelper.openAddEvent(ctx, type, event)) {
+                                        Toast.makeText(ctx, "No calendar app available", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             },
             onDelete = { id ->
@@ -473,6 +531,8 @@ fun MainScreen(
             pendingCount = pendingOps.size,
             remindersEnabled = remindersEnabled,
             compressPhotos = compressPhotos,
+            calendarSyncEnabled = calendarSyncEnabled,
+            tasksSyncEnabled = tasksSyncEnabled,
             workspaces = workspaces,
             activeWorkspace = activeWorkspace,
             onDismiss = { showSettings = false },
@@ -534,6 +594,8 @@ private fun SettingsDialog(
     pendingCount: Int,
     remindersEnabled: Boolean,
     compressPhotos: Boolean,
+    calendarSyncEnabled: Boolean,
+    tasksSyncEnabled: Boolean,
     workspaces: List<Workspace>,
     activeWorkspace: Workspace,
     onDismiss: () -> Unit,
@@ -546,6 +608,8 @@ private fun SettingsDialog(
     var showJoinWorkspace by remember { mutableStateOf(false) }
     var confirmRemoveWorkspace by remember { mutableStateOf<Workspace?>(null) }
     var createdWorkspaceResult by remember { mutableStateOf<Pair<Workspace, String>?>(null) }
+    var authorizingTasks by remember { mutableStateOf(false) }
+    var tasksAuthError by remember { mutableStateOf<String?>(null) }
     val requestNotificationPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
@@ -553,6 +617,47 @@ private fun SettingsDialog(
             vm.setRemindersEnabled(true)
         } else {
             Toast.makeText(ctx, "Notification permission is required for reminders", Toast.LENGTH_SHORT).show()
+        }
+    }
+    val requestCalendarPermissions = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { grants ->
+        val granted = grants[Manifest.permission.READ_CALENDAR] == true &&
+            grants[Manifest.permission.WRITE_CALENDAR] == true
+        if (granted) {
+            vm.setCalendarSyncEnabled(true)
+            vm.pullExternalScheduleChanges()
+        } else {
+            Toast.makeText(
+                ctx,
+                "Calendar read & write permissions are required for 2-way sync",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+    val tasksAuthLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult(),
+    ) { res ->
+        scope.launch {
+            try {
+                if (res.resultCode != Activity.RESULT_OK) {
+                    tasksAuthError = "Google Tasks authorization was cancelled."
+                } else {
+                    val result = vm.auth.resultFromIntent(res.data)
+                    if (vm.auth.hasTasksAccess(result)) {
+                        vm.auth.acceptTasks(result)
+                        vm.setTasksSyncEnabled(true)
+                        vm.pullExternalScheduleChanges()
+                        tasksAuthError = null
+                    } else {
+                        tasksAuthError = GoogleAuth.TASKS_PERMISSION_MISSING
+                    }
+                }
+            } catch (e: Exception) {
+                tasksAuthError = GoogleAuth.describe(e)
+            } finally {
+                authorizingTasks = false
+            }
         }
     }
     AlertDialog(
@@ -584,6 +689,110 @@ private fun SettingsDialog(
                 }
                 if (pendingCount > 0) {
                     TextButton(onClick = { confirmDiscard = true }) { Text("Discard unsynced changes…") }
+                }
+                HorizontalDivider()
+                Text("2-way Calendar & Tasks sync", style = MaterialTheme.typography.labelMedium)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("2-way Google Calendar sync", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            "Syncs future events & pulls postponements from Google Calendar",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = calendarSyncEnabled,
+                        onCheckedChange = { checked ->
+                            if (checked) {
+                                if (CalendarSyncManager.hasPermissions(ctx)) {
+                                    vm.setCalendarSyncEnabled(true)
+                                    vm.pullExternalScheduleChanges()
+                                } else {
+                                    requestCalendarPermissions.launch(
+                                        arrayOf(
+                                            Manifest.permission.READ_CALENDAR,
+                                            Manifest.permission.WRITE_CALENDAR,
+                                        ),
+                                    )
+                                }
+                            } else {
+                                vm.setCalendarSyncEnabled(false)
+                            }
+                        },
+                        modifier = Modifier.semantics { contentDescription = "2-way Google Calendar sync" },
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("2-way Google Tasks sync", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            "Opt-in sync — due date postponements in Google Tasks update here",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = tasksSyncEnabled,
+                        enabled = !authorizingTasks,
+                        onCheckedChange = { checked ->
+                            if (checked) {
+                                authorizingTasks = true
+                                tasksAuthError = null
+                                scope.launch {
+                                    try {
+                                        val result = vm.authorizeTasks()
+                                        val pending = result.pendingIntent
+                                        if (result.hasResolution() && pending != null) {
+                                            tasksAuthLauncher.launch(
+                                                IntentSenderRequest.Builder(pending.intentSender).build(),
+                                            )
+                                            return@launch
+                                        }
+                                        if (vm.auth.hasTasksAccess(result)) {
+                                            vm.auth.acceptTasks(result)
+                                            vm.setTasksSyncEnabled(true)
+                                            vm.pullExternalScheduleChanges()
+                                        } else {
+                                            tasksAuthError = GoogleAuth.TASKS_PERMISSION_MISSING
+                                        }
+                                    } catch (e: Exception) {
+                                        tasksAuthError = GoogleAuth.describe(e)
+                                    }
+                                    authorizingTasks = false
+                                }
+                            } else {
+                                tasksAuthError = null
+                                vm.setTasksSyncEnabled(false)
+                            }
+                        },
+                        modifier = Modifier.semantics { contentDescription = "2-way Google Tasks sync" },
+                    )
+                }
+                tasksAuthError?.let { err ->
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { ctx.openUrl("https://console.cloud.google.com/apis/library/tasks.googleapis.com") },
+                    ) {
+                        Text("Enable Tasks API")
+                    }
                 }
                 HorizontalDivider()
                 Text("Reminders", style = MaterialTheme.typography.labelMedium)
