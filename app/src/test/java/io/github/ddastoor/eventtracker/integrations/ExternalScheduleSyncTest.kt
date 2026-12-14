@@ -139,13 +139,14 @@ class ExternalScheduleSyncTest {
 
         server.enqueue(
             MockResponse().setBody(
-                """{"id":"task_abc","title":"Dentist","notes":"Dr. Patel","due":"2026-12-18T00:00:00.000Z","status":"needsAction"}""",
+                """{"id":"task_abc","title":"Dentist","notes":"Dr. Patel","due":"2026-12-18T00:00:00.000Z","status":"needsAction","webViewLink":"https://tasks.google.com/task/task_abc"}""",
             ),
         )
         val created = api.createTask("Dentist", "Dr. Patel", "2026-12-18T00:00:00.000Z")
         assertEquals("task_abc", created.id)
         assertEquals("Dentist", created.title)
         assertEquals("2026-12-18T00:00:00.000Z", created.due)
+        assertEquals("https://tasks.google.com/task/task_abc", created.webViewLink)
         val createReq = server.takeRequest()
         assertEquals("POST", createReq.method)
         assertEquals("/tasks/v1/lists/@default/tasks", createReq.requestUrl!!.encodedPath)
@@ -154,23 +155,25 @@ class ExternalScheduleSyncTest {
 
         server.enqueue(
             MockResponse().setBody(
-                """{"id":"task_abc","title":"Dentist","notes":"Postponed","due":"2026-12-22T00:00:00.000Z","status":"needsAction"}""",
+                """{"id":"task_abc","title":"Dentist","notes":"Postponed","due":"2026-12-22T00:00:00.000Z","status":"needsAction","webViewLink":"https://tasks.google.com/task/task_abc"}""",
             ),
         )
         val updated = api.updateTask("task_abc", "Dentist", "Postponed", "2026-12-22T00:00:00.000Z")
         assertEquals("2026-12-22T00:00:00.000Z", updated.due)
+        assertEquals("https://tasks.google.com/task/task_abc", updated.webViewLink)
         val updateReq = server.takeRequest()
         assertEquals("PATCH", updateReq.method)
         assertEquals("/tasks/v1/lists/@default/tasks/task_abc", updateReq.requestUrl!!.encodedPath)
 
         server.enqueue(
             MockResponse().setBody(
-                """{"id":"task_abc","title":"Dentist","due":"2026-12-22T00:00:00.000Z","status":"needsAction"}""",
+                """{"id":"task_abc","title":"Dentist","due":"2026-12-22T00:00:00.000Z","status":"needsAction","webViewLink":"https://tasks.google.com/task/task_abc"}""",
             ),
         )
         val fetched = api.getTask("task_abc")
         assertNotNull(fetched)
         assertEquals("2026-12-22T00:00:00.000Z", fetched!!.due)
+        assertEquals("https://tasks.google.com/task/task_abc", fetched.webViewLink)
         val getReq = server.takeRequest()
         assertEquals("GET", getReq.method)
         assertEquals("/tasks/v1/lists/@default/tasks/task_abc", getReq.requestUrl!!.encodedPath)
@@ -340,6 +343,59 @@ class FutureEventAlertReceiverTest {
             "Expected future event alarm scheduled after BOOT_COMPLETED",
             scheduled.any { it.triggerAtMs == (now + 7_200L) * 1000L },
         )
+    }
+
+    @Test
+    fun `BootCompletedReceiver upgrades alarms on ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED`() {
+        val app = org.robolectric.RuntimeEnvironment.getApplication() as FutureAlertTestApp
+        val repo = app.container.repository
+        val now = io.github.ddastoor.eventtracker.data.nowEpochSeconds()
+        val dentist = io.github.ddastoor.eventtracker.data.EventType("dentist", "Dentist", 0xFF7B4FC9, "🦷", true, 100)
+        val futureEvent = Event(id = "e_exact_perm", timestamp = now + 5_400L, typeId = "dentist", note = "Exact alarm test")
+
+        org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(false)
+        org.junit.Assert.assertFalse(io.github.ddastoor.eventtracker.reminders.FutureEventAlertScheduler.canScheduleExact(app))
+
+        repo.submit(io.github.ddastoor.eventtracker.data.Op.UpsertType(dentist))
+        repo.submit(io.github.ddastoor.eventtracker.data.Op.UpsertEvent(futureEvent))
+        awaitCondition { repo.snapshot.value.events.any { it.id == "e_exact_perm" } }
+
+        val am = app.getSystemService(android.app.AlarmManager::class.java)
+        io.github.ddastoor.eventtracker.reminders.FutureEventAlertScheduler.cancelAll(app)
+
+        org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
+        assertTrue(io.github.ddastoor.eventtracker.reminders.FutureEventAlertScheduler.canScheduleExact(app))
+
+        io.github.ddastoor.eventtracker.reminders.BootCompletedReceiver().onReceive(
+            app,
+            android.content.Intent(android.app.AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED),
+        )
+
+        val scheduled = org.robolectric.Shadows.shadowOf(am).scheduledAlarms
+        assertTrue(
+            "Expected future event alarm rescheduled on SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED",
+            scheduled.any { it.triggerAtMs == (now + 5_400L) * 1000L },
+        )
+    }
+
+    @Test
+    fun `GoogleTasksApi openGoogleTasksApp launches deep link in Tasks package or falls back to web`() {
+        val app = org.robolectric.RuntimeEnvironment.getApplication() as FutureAlertTestApp
+        val shadowApp = org.robolectric.Shadows.shadowOf(app)
+        while (shadowApp.nextStartedActivity != null) { /* drain prior intents */ }
+
+        assertTrue(GoogleTasksApi.openGoogleTasksApp(app, "https://tasks.google.com/task/task_42"))
+        val deepIntent = shadowApp.nextStartedActivity
+        assertNotNull(deepIntent)
+        assertEquals(android.content.Intent.ACTION_VIEW, deepIntent!!.action)
+        assertEquals("https://tasks.google.com/task/task_42", deepIntent.dataString)
+        assertEquals(GoogleTasksApi.GOOGLE_TASKS_PACKAGE, deepIntent.`package`)
+
+        assertTrue(GoogleTasksApi.openGoogleTasksApp(app, null))
+        val fallbackIntent = shadowApp.nextStartedActivity
+        assertNotNull(fallbackIntent)
+        assertEquals(android.content.Intent.ACTION_VIEW, fallbackIntent!!.action)
+        assertEquals(GoogleTasksApi.DEFAULT_WEB_URL, fallbackIntent.dataString)
     }
 
     @Test

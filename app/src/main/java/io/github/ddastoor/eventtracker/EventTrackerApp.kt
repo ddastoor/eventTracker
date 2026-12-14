@@ -56,6 +56,8 @@ data class ExternalSyncOutcome(
     val calendarSynced: Boolean = false,
     val fallbackCalendarIntent: Boolean = false,
     val tasksSynced: Boolean = false,
+    val syncedToGoogleTasks: Boolean = false,
+    val syncedGoogleTaskLink: String? = null,
     val tasksError: String? = null,
 )
 
@@ -256,6 +258,7 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
         var calendarSynced = false
         var fallbackCalendarIntent = false
         var tasksSynced = false
+        var syncedGoogleTaskLink: String? = null
         var tasksError: String? = null
 
         val wantsCalendar = syncCalendar || updated.calendarEventId != null
@@ -290,6 +293,7 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
                     tasksApi.createTask(taskTitle, taskNotes, dueIso)
                 }
                 tasksSynced = true
+                syncedGoogleTaskLink = remote.webViewLink?.takeIf { it.isNotBlank() }
                 if (remote.id.isNotBlank() && remote.id != updated.googleTaskId) {
                     updated = updated.copy(googleTaskId = remote.id)
                     repository.submit(Op.UpsertEvent(updated))
@@ -303,11 +307,15 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
 
         FutureEventAlertScheduler.syncAll(app, repository.snapshot.value.apply(Op.UpsertEvent(updated)))
 
+        val syncedToGoogleTasks = tasksSynced && syncTasks &&
+            io.github.ddastoor.eventtracker.integrations.CalendarHelper.isFutureEvent(updated.timestamp)
         return ExternalSyncOutcome(
             event = updated,
             calendarSynced = calendarSynced,
             fallbackCalendarIntent = fallbackCalendarIntent,
             tasksSynced = tasksSynced,
+            syncedToGoogleTasks = syncedToGoogleTasks,
+            syncedGoogleTaskLink = if (syncedToGoogleTasks) syncedGoogleTaskLink else null,
             tasksError = tasksError,
         )
     }
