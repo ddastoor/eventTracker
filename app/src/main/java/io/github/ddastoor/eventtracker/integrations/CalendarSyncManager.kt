@@ -13,6 +13,8 @@ import io.github.ddastoor.eventtracker.data.EventType
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.abs
 
@@ -21,6 +23,9 @@ import kotlin.math.abs
  */
 object ExternalScheduleReconciler {
     const val RESCHEDULE_THRESHOLD_SECONDS: Long = 60L
+    private const val SCHEDULED_PREFIX = "Scheduled:"
+    private val taskTimeFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("h:mm a", Locale.US)
+    private val taskDateTimeFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, MMM d, yyyy '·' h:mm a", Locale.US)
 
     /**
      * Returns the new event timestamp in epoch seconds when the linked Google Calendar event's
@@ -68,6 +73,35 @@ object ExternalScheduleReconciler {
     ): String {
         val localDate = Instant.ofEpochSecond(epochSeconds).atZone(zone).toLocalDate()
         return "${localDate}T00:00:00.000Z"
+    }
+
+    /** Formats a Google Task title with the exact local time so the time is visible in Google Tasks. */
+    fun formatTaskTitleWithTime(
+        typeName: String,
+        epochSeconds: Long,
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): String {
+        val localTime = Instant.ofEpochSecond(epochSeconds).atZone(zone).format(taskTimeFormatter)
+        return "${typeName.trim()} ($localTime)"
+    }
+
+    /**
+     * Prepends `"Scheduled: <date · time>"` above the user's trimmed note for Google Tasks,
+     * replacing any existing leading `"Scheduled:"` line so reschedules never duplicate the prefix.
+     */
+    fun formatTaskNotesWithSchedule(
+        note: String,
+        epochSeconds: Long,
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): String {
+        val formattedDateTime = Instant.ofEpochSecond(epochSeconds).atZone(zone).format(taskDateTimeFormatter)
+        val header = "$SCHEDULED_PREFIX $formattedDateTime"
+        val cleanedBody = note.trim()
+            .lines()
+            .dropWhile { it.trimStart().startsWith(SCHEDULED_PREFIX) }
+            .joinToString("\n")
+            .trim()
+        return if (cleanedBody.isEmpty()) header else "$header\n$cleanedBody"
     }
 }
 
@@ -127,7 +161,8 @@ object CalendarSyncManager {
     }.getOrNull()
 
     /**
-     * Inserts or updates [event] in the user's primary calendar via `CalendarContract.Events`.
+     * Inserts or updates [event] in the user's primary calendar via `CalendarContract.Events` and
+     * ensures an exact-time (`0` minutes before) `CalendarContract.Reminders` alert exists.
      * Returns the resulting `CalendarContract.Events._ID`, or null if permissions are missing or
      * no writable calendar is available.
      */
@@ -151,13 +186,17 @@ object CalendarSyncManager {
                 put(CalendarContract.Events.TITLE, type.name)
                 put(CalendarContract.Events.DESCRIPTION, description)
                 put(CalendarContract.Events.EVENT_TIMEZONE, tzId)
+                put(CalendarContract.Events.HAS_ALARM, 1)
             }
 
             val existingId = event.calendarEventId
             if (existingId != null) {
                 val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, existingId)
                 val updatedRows = resolver.update(uri, baseValues, null, null)
-                if (updatedRows > 0) return@runCatching existingId
+                if (updatedRows > 0) {
+                    ensureEventReminder(resolver, existingId, minutesBefore = 0)
+                    return@runCatching existingId
+                }
             }
 
             val calendarId = findPrimaryCalendarId(resolver, accountEmail) ?: return@runCatching null
@@ -166,8 +205,34 @@ object CalendarSyncManager {
             }
             val insertedUri = resolver.insert(CalendarContract.Events.CONTENT_URI, insertValues)
                 ?: return@runCatching null
-            ContentUris.parseId(insertedUri).takeIf { it > 0L }
+            val eventId = ContentUris.parseId(insertedUri).takeIf { it > 0L } ?: return@runCatching null
+            ensureEventReminder(resolver, eventId, minutesBefore = 0)
+            eventId
         }.getOrNull()
+    }
+
+    /**
+     * Replaces any existing reminder rows for [eventId] with a single alert reminder firing
+     * [minutesBefore] minutes before the event start (`0` = exact event time).
+     */
+    internal fun ensureEventReminder(
+        resolver: ContentResolver,
+        eventId: Long,
+        minutesBefore: Int = 0,
+    ) {
+        runCatching {
+            resolver.delete(
+                CalendarContract.Reminders.CONTENT_URI,
+                "${CalendarContract.Reminders.EVENT_ID} = ?",
+                arrayOf(eventId.toString()),
+            )
+            val reminderValues = ContentValues().apply {
+                put(CalendarContract.Reminders.EVENT_ID, eventId)
+                put(CalendarContract.Reminders.MINUTES, minutesBefore)
+                put(CalendarContract.Reminders.METHOD, CalendarContract.Reminders.METHOD_ALERT)
+            }
+            resolver.insert(CalendarContract.Reminders.CONTENT_URI, reminderValues)
+        }
     }
 
     /** Deletes a linked calendar event row cleanly. */

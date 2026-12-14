@@ -29,6 +29,7 @@ import io.github.ddastoor.eventtracker.data.nowEpochSeconds
 import io.github.ddastoor.eventtracker.integrations.CalendarSyncManager
 import io.github.ddastoor.eventtracker.integrations.ExternalScheduleReconciler
 import io.github.ddastoor.eventtracker.integrations.ShortcutsManager
+import io.github.ddastoor.eventtracker.reminders.FutureEventAlertScheduler
 import io.github.ddastoor.eventtracker.reminders.ReminderPreferences
 import io.github.ddastoor.eventtracker.reminders.ReminderScheduler
 import io.github.ddastoor.eventtracker.stats.DueCalculator
@@ -139,6 +140,10 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
     val spreadsheetUrl: String? get() = backend?.spreadsheetUrl
 
     init {
+        addSnapshotListener { snap ->
+            FutureEventAlertScheduler.syncAll(app, snap)
+        }
+        FutureEventAlertScheduler.syncAll(app, repository.snapshot.value)
         if (connectToGoogle) {
             addSnapshotListener { snap ->
                 ShortcutsManager.refreshDynamicShortcuts(app, snap)
@@ -242,7 +247,10 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
         syncTasks: Boolean,
     ): ExternalSyncOutcome {
         repository.submit(Op.UpsertEvent(event))
-        if (type == null) return ExternalSyncOutcome(event)
+        if (type == null) {
+            FutureEventAlertScheduler.syncAll(app, repository.snapshot.value.apply(Op.UpsertEvent(event)))
+            return ExternalSyncOutcome(event)
+        }
 
         var updated = event
         var calendarSynced = false
@@ -273,12 +281,13 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
         val wantsTasks = (syncTasks || updated.googleTaskId != null) && _tasksSyncEnabled.value
         if (wantsTasks) {
             val dueIso = ExternalScheduleReconciler.formatTaskDueIso(updated.timestamp)
-            val notes = updated.note.trim().ifEmpty { "Logged in Event Tracker" }
+            val taskTitle = ExternalScheduleReconciler.formatTaskTitleWithTime(type.name, updated.timestamp)
+            val taskNotes = ExternalScheduleReconciler.formatTaskNotesWithSchedule(updated.note, updated.timestamp)
             try {
                 val remote = if (updated.googleTaskId != null) {
-                    tasksApi.updateTask(updated.googleTaskId!!, type.name, notes, dueIso)
+                    tasksApi.updateTask(updated.googleTaskId!!, taskTitle, taskNotes, dueIso)
                 } else {
-                    tasksApi.createTask(type.name, notes, dueIso)
+                    tasksApi.createTask(taskTitle, taskNotes, dueIso)
                 }
                 tasksSynced = true
                 if (remote.id.isNotBlank() && remote.id != updated.googleTaskId) {
@@ -291,6 +300,8 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
                 tasksError = e.message ?: "Could not sync with Google Tasks."
             }
         }
+
+        FutureEventAlertScheduler.syncAll(app, repository.snapshot.value.apply(Op.UpsertEvent(updated)))
 
         return ExternalSyncOutcome(
             event = updated,
@@ -335,17 +346,25 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
                 }
             }
 
+            var updatedSnap = snap
             for ((id, updated) in updatedEvents) {
-                repository.submit(Op.UpsertEvent(updated))
+                val op = Op.UpsertEvent(updated)
+                repository.submit(op)
+                updatedSnap = updatedSnap.apply(op)
                 val type = snap.type(updated.typeId) ?: continue
                 if (id in movedByCalendar && updated.googleTaskId != null && _tasksSyncEnabled.value) {
                     val dueIso = ExternalScheduleReconciler.formatTaskDueIso(updated.timestamp)
-                    val notes = updated.note.trim().ifEmpty { "Logged in Event Tracker" }
-                    runCatching { tasksApi.updateTask(updated.googleTaskId, type.name, notes, dueIso) }
+                    val taskTitle = ExternalScheduleReconciler.formatTaskTitleWithTime(type.name, updated.timestamp)
+                    val taskNotes = ExternalScheduleReconciler.formatTaskNotesWithSchedule(updated.note, updated.timestamp)
+                    runCatching { tasksApi.updateTask(updated.googleTaskId, taskTitle, taskNotes, dueIso) }
                 }
                 if (id in movedByTasks && updated.calendarEventId != null && _calendarSyncEnabled.value && CalendarSyncManager.hasPermissions(app)) {
                     runCatching { CalendarSyncManager.upsertCalendarEvent(app, _account.value, type, updated) }
                 }
+            }
+
+            if (updatedEvents.isNotEmpty()) {
+                FutureEventAlertScheduler.syncAll(app, updatedSnap)
             }
 
             updatedEvents.size
@@ -362,7 +381,10 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
     /** Deletes an event locally and removes any linked Calendar event or Google Task cleanly. */
     fun deleteEvent(eventId: String) {
         val existing = repository.snapshot.value.events.firstOrNull { it.id == eventId }
-        repository.submit(Op.DeleteEvent(eventId, existing?.shard.orEmpty()))
+        val deleteOp = Op.DeleteEvent(eventId, existing?.shard.orEmpty())
+        repository.submit(deleteOp)
+        FutureEventAlertScheduler.cancel(app, eventId)
+        FutureEventAlertScheduler.syncAll(app, repository.snapshot.value.apply(deleteOp))
         if (existing != null) {
             existing.calendarEventId?.let { calId ->
                 scope.launch { runCatching { CalendarSyncManager.deleteCalendarEvent(app, calId) } }
@@ -498,6 +520,7 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
         _calendarSyncEnabled.value = false
         _tasksSyncEnabled.value = false
         refreshCalendarObserver()
+        FutureEventAlertScheduler.cancelAll(app)
         if (connectToGoogle) {
             SyncScheduler.cancel(app)
             ReminderScheduler.syncSchedule(app, false)
