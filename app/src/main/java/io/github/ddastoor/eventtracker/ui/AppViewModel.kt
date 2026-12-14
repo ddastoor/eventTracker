@@ -99,6 +99,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         syncTasks: Boolean,
     ): ExternalSyncOutcome = container.saveEventWithExternalSync(event, type, syncCalendar, syncTasks)
 
+    fun recordPendingCalendarLink(eventId: String) = container.recordPendingCalendarLink(eventId)
+
     fun pullExternalScheduleChanges() {
         viewModelScope.launch { runCatching { container.pullExternalScheduleChanges() } }
     }

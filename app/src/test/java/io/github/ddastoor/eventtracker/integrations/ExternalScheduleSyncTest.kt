@@ -131,6 +131,76 @@ class ExternalScheduleSyncTest {
         )
     }
 
+    @Test
+    fun `selectBestMatchingCalendarEvent matches title case-insensitively, picks closest time, tie-breaks by highest id, and filters deleted, excluded, and out-of-window rows`() {
+        val expected = LocalDateTime.of(2026, 12, 18, 14, 0, 0).atZone(utc).toEpochSecond()
+        val exactMs = expected * 1000L
+
+        val candidates = listOf(
+            // Deleted row at exact time must be ignored
+            CalendarCandidate(calendarEventId = 999L, title = "Dentist", startMillis = exactMs, isDeleted = true),
+            // Already-linked id at exact time must be excluded
+            CalendarCandidate(calendarEventId = 100L, title = "Dentist", startMillis = exactMs),
+            // Different title must be ignored
+            CalendarCandidate(calendarEventId = 101L, title = "Haircut", startMillis = exactMs),
+            // Outside ±24h window (+24h + 1s) must be ignored
+            CalendarCandidate(calendarEventId = 102L, title = "Dentist", startMillis = (expected + 24L * 3600L + 1L) * 1000L),
+            // Valid match +2h away
+            CalendarCandidate(calendarEventId = 200L, title = "  dentist  ", startMillis = (expected + 7_200L) * 1000L),
+            // Closer valid match -30m away (older id)
+            CalendarCandidate(calendarEventId = 201L, title = "DENTIST", startMillis = (expected - 1_800L) * 1000L),
+            // Equally close valid match +30m away (higher id -> wins tie-break!)
+            CalendarCandidate(calendarEventId = 205L, title = "dentist", startMillis = (expected + 1_800L) * 1000L),
+        )
+
+        val winner = ExternalScheduleReconciler.selectBestMatchingCalendarEvent(
+            typeName = "Dentist",
+            expectedTimestampSeconds = expected,
+            candidates = candidates,
+            excludedIds = setOf(100L),
+        )
+        assertNotNull(winner)
+        assertEquals(205L, winner!!.calendarEventId)
+
+        // Exact 24h boundary is still eligible when no closer candidate exists
+        val boundaryCandidate = CalendarCandidate(
+            calendarEventId = 300L,
+            title = "Dentist",
+            startMillis = (expected + 24L * 3600L) * 1000L,
+        )
+        assertEquals(
+            300L,
+            ExternalScheduleReconciler.selectBestMatchingCalendarEvent(
+                typeName = "Dentist",
+                expectedTimestampSeconds = expected,
+                candidates = listOf(boundaryCandidate),
+            )?.calendarEventId,
+        )
+
+        // Beyond 24h boundary returns null
+        val tooFarCandidate = CalendarCandidate(
+            calendarEventId = 301L,
+            title = "Dentist",
+            startMillis = (expected + 24L * 3600L + 1L) * 1000L,
+        )
+        assertNull(
+            ExternalScheduleReconciler.selectBestMatchingCalendarEvent(
+                typeName = "Dentist",
+                expectedTimestampSeconds = expected,
+                candidates = listOf(tooFarCandidate),
+            ),
+        )
+
+        // Blank type name returns null
+        assertNull(
+            ExternalScheduleReconciler.selectBestMatchingCalendarEvent(
+                typeName = "   ",
+                expectedTimestampSeconds = expected,
+                candidates = candidates,
+            ),
+        )
+    }
+
     // ---------------------------------------------------------------- GoogleTasksApi
 
     @Test
@@ -518,5 +588,224 @@ class FutureEventAlertReceiverTest {
             android.provider.CalendarContract.Reminders.METHOD_ALERT,
             insertedReminders[1].getAsInteger(android.provider.CalendarContract.Reminders.METHOD),
         )
+    }
+
+    @Test
+    fun `unlinked save pops up Google Calendar, auto-links on pull with adjusted time, updates linked in-place, and respects calendarSyncEnabled false`() = runBlocking {
+        val app = org.robolectric.RuntimeEnvironment.getApplication() as FutureAlertTestApp
+        org.robolectric.Shadows.shadowOf(app).grantPermissions(
+            android.Manifest.permission.READ_CALENDAR,
+            android.Manifest.permission.WRITE_CALENDAR,
+        )
+
+        data class FakeCalRow(val id: Long, var title: String, var dtStart: Long, var deleted: Int = 0)
+        val calRows = mutableMapOf<Long, FakeCalRow>()
+        val insertedEvents = mutableListOf<android.content.ContentValues>()
+        val updatedEvents = mutableListOf<Pair<Long, android.content.ContentValues>>()
+        val deletedEventIds = mutableListOf<Long>()
+
+        val fakeCalendarProvider = object : android.content.ContentProvider() {
+            override fun onCreate(): Boolean = true
+
+            override fun query(
+                uri: android.net.Uri,
+                projection: Array<out String>?,
+                selection: String?,
+                selectionArgs: Array<out String>?,
+                sortOrder: String?,
+            ): android.database.Cursor? {
+                if (uri == android.provider.CalendarContract.Calendars.CONTENT_URI) {
+                    return android.database.MatrixCursor(
+                        arrayOf(
+                            android.provider.CalendarContract.Calendars._ID,
+                            android.provider.CalendarContract.Calendars.ACCOUNT_NAME,
+                            android.provider.CalendarContract.Calendars.IS_PRIMARY,
+                        ),
+                    ).apply {
+                        addRow(arrayOf<Any>(10L, "me@gmail.com", 1))
+                    }
+                }
+                if (uri == android.provider.CalendarContract.Events.CONTENT_URI) {
+                    val minMs = selectionArgs?.getOrNull(0)?.toLongOrNull() ?: Long.MIN_VALUE
+                    val maxMs = selectionArgs?.getOrNull(1)?.toLongOrNull() ?: Long.MAX_VALUE
+                    return android.database.MatrixCursor(
+                        arrayOf(
+                            android.provider.CalendarContract.Events._ID,
+                            android.provider.CalendarContract.Events.TITLE,
+                            android.provider.CalendarContract.Events.DTSTART,
+                            android.provider.CalendarContract.Events.DELETED,
+                        ),
+                    ).apply {
+                        for (row in calRows.values) {
+                            if (row.deleted == 0 && row.dtStart in minMs..maxMs) {
+                                addRow(arrayOf<Any>(row.id, row.title, row.dtStart, row.deleted))
+                            }
+                        }
+                    }
+                }
+                if (uri.toString().startsWith("${android.provider.CalendarContract.Events.CONTENT_URI}/")) {
+                    val rowId = android.content.ContentUris.parseId(uri)
+                    return android.database.MatrixCursor(
+                        arrayOf(
+                            android.provider.CalendarContract.Events._ID,
+                            android.provider.CalendarContract.Events.DTSTART,
+                            android.provider.CalendarContract.Events.DELETED,
+                        ),
+                    ).apply {
+                        calRows[rowId]?.let { row ->
+                            addRow(arrayOf<Any>(row.id, row.dtStart, row.deleted))
+                        }
+                    }
+                }
+                return null
+            }
+
+            override fun getType(uri: android.net.Uri): String? = null
+
+            override fun insert(uri: android.net.Uri, values: android.content.ContentValues?): android.net.Uri? {
+                val copy = android.content.ContentValues(values)
+                return when (uri) {
+                    android.provider.CalendarContract.Events.CONTENT_URI -> {
+                        insertedEvents += copy
+                        val nextId = (calRows.keys.maxOrNull() ?: 800L) + 1L
+                        calRows[nextId] = FakeCalRow(
+                            id = nextId,
+                            title = copy.getAsString(android.provider.CalendarContract.Events.TITLE).orEmpty(),
+                            dtStart = copy.getAsLong(android.provider.CalendarContract.Events.DTSTART) ?: 0L,
+                        )
+                        android.content.ContentUris.withAppendedId(uri, nextId)
+                    }
+                    android.provider.CalendarContract.Reminders.CONTENT_URI ->
+                        android.content.ContentUris.withAppendedId(uri, 1L)
+                    else -> null
+                }
+            }
+
+            override fun delete(uri: android.net.Uri, selection: String?, selectionArgs: Array<out String>?): Int {
+                if (uri.toString().startsWith("${android.provider.CalendarContract.Events.CONTENT_URI}/")) {
+                    val rowId = android.content.ContentUris.parseId(uri)
+                    deletedEventIds += rowId
+                    return if (calRows.remove(rowId) != null) 1 else 0
+                }
+                return 0
+            }
+
+            override fun update(
+                uri: android.net.Uri,
+                values: android.content.ContentValues?,
+                selection: String?,
+                selectionArgs: Array<out String>?,
+            ): Int {
+                if (uri.toString().startsWith("${android.provider.CalendarContract.Events.CONTENT_URI}/")) {
+                    val rowId = android.content.ContentUris.parseId(uri)
+                    val existing = calRows[rowId] ?: return 0
+                    val copy = android.content.ContentValues(values)
+                    updatedEvents += rowId to copy
+                    copy.getAsLong(android.provider.CalendarContract.Events.DTSTART)?.let { existing.dtStart = it }
+                    copy.getAsString(android.provider.CalendarContract.Events.TITLE)?.let { existing.title = it }
+                    return 1
+                }
+                return 0
+            }
+        }
+        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal(
+            android.provider.CalendarContract.AUTHORITY,
+            fakeCalendarProvider,
+        )
+
+        val container = app.container
+        val repo = container.repository
+        val dentist = io.github.ddastoor.eventtracker.data.EventType("dentist", "Dentist", 0xFF7B4FC9, "🦷", true, 100)
+        repo.submit(io.github.ddastoor.eventtracker.data.Op.UpsertType(dentist))
+        awaitCondition { repo.snapshot.value.type("dentist") != null }
+
+        val originalTs = io.github.ddastoor.eventtracker.data.nowEpochSeconds() + 7_200L
+        val newEvent = Event(id = "e_autolink_1", timestamp = originalTs, typeId = "dentist", note = "Dr. Patel")
+
+        // 1. With calendarSyncEnabled = true & permissions granted, saving an UNLINKED future event
+        //    must pop up Google Calendar (fallbackCalendarIntent = true), must NOT silently insert,
+        //    and must record it for auto-linking.
+        container.setCalendarSyncEnabled(true)
+        val saveOutcome = container.saveEventWithExternalSync(
+            event = newEvent,
+            type = dentist,
+            syncCalendar = true,
+            syncTasks = false,
+        )
+        assertTrue("Expected Google Calendar composer popup for unlinked event", saveOutcome.fallbackCalendarIntent)
+        org.junit.Assert.assertFalse("Must not silently insert into CalendarContract.Events", saveOutcome.calendarSynced)
+        assertNull("New event must remain unlinked until saved in Google Calendar", saveOutcome.event.calendarEventId)
+        assertTrue("Expected zero silent inserts into CalendarContract.Events", insertedEvents.isEmpty())
+        assertTrue(
+            "Expected event id to be tracked for auto-linking",
+            "e_autolink_1" in container.pendingCalendarLinkIds(),
+        )
+
+        // 2. Simulate the user tapping Save in Google Calendar with start time adjusted +15 min.
+        //    pullExternalScheduleChanges() auto-links calendarEventId and reconciles the new time.
+        val userAdjustedTs = originalTs + 900L
+        calRows[901L] = FakeCalRow(id = 901L, title = "Dentist", dtStart = userAdjustedTs * 1000L)
+
+        val pulledCount = container.pullExternalScheduleChanges()
+        assertEquals(1, pulledCount)
+        awaitCondition {
+            val saved = repo.snapshot.value.events.firstOrNull { it.id == "e_autolink_1" }
+            saved?.calendarEventId == 901L && saved.timestamp == userAdjustedTs
+        }
+        val autoLinked = repo.snapshot.value.events.single { it.id == "e_autolink_1" }
+        assertEquals(901L, autoLinked.calendarEventId)
+        assertEquals(userAdjustedTs, autoLinked.timestamp)
+        org.junit.Assert.assertFalse(
+            "Auto-linked event id should be removed from pending links",
+            "e_autolink_1" in container.pendingCalendarLinkIds(),
+        )
+
+        // 3. Editing that ALREADY-LINKED event with calendarSyncEnabled = true updates in-place (no duplicate insert).
+        val editedTs = userAdjustedTs + 3_600L
+        val editOutcome = container.saveEventWithExternalSync(
+            event = autoLinked.copy(timestamp = editedTs, note = "Updated room 3"),
+            type = dentist,
+            syncCalendar = true,
+            syncTasks = false,
+        )
+        assertTrue("Already-linked event should 2-way sync in-place", editOutcome.calendarSynced)
+        org.junit.Assert.assertFalse("Already-linked event should not pop up duplicate composer", editOutcome.fallbackCalendarIntent)
+        assertEquals(901L, editOutcome.event.calendarEventId)
+        assertTrue("Expected zero Calendar inserts on in-place update", insertedEvents.isEmpty())
+        assertEquals(1, updatedEvents.size)
+        assertEquals(901L, updatedEvents.single().first)
+        assertEquals(editedTs * 1000L, updatedEvents.single().second.getAsLong(android.provider.CalendarContract.Events.DTSTART))
+
+        // 4. With calendarSyncEnabled = false (even though permissions are still granted!),
+        //    saving NEVER silently writes to CalendarContract.Events and always pops up Google Calendar,
+        //    and deleting NEVER deletes from CalendarContract.Events.
+        container.setCalendarSyncEnabled(false)
+        val unlinkedOff = Event(id = "e_sync_off", timestamp = originalTs + 14_400L, typeId = "dentist", note = "Sync OFF")
+        val offUnlinkedOutcome = container.saveEventWithExternalSync(
+            event = unlinkedOff,
+            type = dentist,
+            syncCalendar = true,
+            syncTasks = false,
+        )
+        assertTrue(offUnlinkedOutcome.fallbackCalendarIntent)
+        org.junit.Assert.assertFalse(offUnlinkedOutcome.calendarSynced)
+        assertTrue(insertedEvents.isEmpty())
+        org.junit.Assert.assertFalse("e_sync_off" in container.pendingCalendarLinkIds())
+
+        val offLinkedOutcome = container.saveEventWithExternalSync(
+            event = autoLinked.copy(timestamp = editedTs + 1_800L),
+            type = dentist,
+            syncCalendar = true,
+            syncTasks = false,
+        )
+        assertTrue("Expected composer popup when calendarSyncEnabled is false", offLinkedOutcome.fallbackCalendarIntent)
+        org.junit.Assert.assertFalse(offLinkedOutcome.calendarSynced)
+        assertEquals("Expected no CalendarContract update when calendarSyncEnabled is false", 1, updatedEvents.size)
+        assertTrue(insertedEvents.isEmpty())
+
+        container.deleteEvent("e_autolink_1")
+        awaitCondition { repo.snapshot.value.events.none { it.id == "e_autolink_1" } }
+        Thread.sleep(100)
+        assertTrue("deleteEvent must not delete Calendar row when calendarSyncEnabled is false", deletedEventIds.isEmpty())
     }
 }

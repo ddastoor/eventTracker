@@ -13,6 +13,7 @@ import io.github.ddastoor.eventtracker.stats.DueCalculator
 object CalendarHelper {
     private const val ONE_HOUR_MILLIS = 3_600_000L
     const val FUTURE_THRESHOLD_SECONDS: Long = 60L
+    const val GOOGLE_CALENDAR_PACKAGE: String = "com.google.android.calendar"
 
     fun isFutureEvent(
         timestampEpochSeconds: Long,
@@ -39,13 +40,7 @@ object CalendarHelper {
         context: Context,
         type: EventType,
         event: Event,
-    ): Boolean {
-        val intent = buildAddEventIntent(type, event)
-        if (context !is Activity) {
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        return runCatching { context.startActivity(intent) }.isSuccess
-    }
+    ): Boolean = launchCalendarIntent(context, buildAddEventIntent(type, event))
 
     fun buildScheduleNextIntent(
         type: EventType,
@@ -90,13 +85,10 @@ object CalendarHelper {
         events: List<Event>,
         nowEpochSeconds: Long = nowEpochSeconds(),
         extraNote: String = "",
-    ): Boolean {
-        val intent = buildScheduleNextIntent(type, events, nowEpochSeconds, extraNote)
-        if (context !is Activity) {
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        return runCatching { context.startActivity(intent) }.isSuccess
-    }
+    ): Boolean = launchCalendarIntent(
+        context,
+        buildScheduleNextIntent(type, events, nowEpochSeconds, extraNote),
+    )
 
     fun buildExpiryReminderIntent(
         type: EventType,
@@ -122,11 +114,24 @@ object CalendarHelper {
         event: Event,
     ): Boolean {
         val intent = buildExpiryReminderIntent(type, event) ?: return false
-        if (context !is Activity) {
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        return runCatching { context.startActivity(intent) }.isSuccess
+        return launchCalendarIntent(context, intent)
     }
+
+    private fun launchCalendarIntent(
+        context: Context,
+        baseIntent: Intent,
+    ): Boolean = runCatching {
+        val googleIntent = Intent(baseIntent).setPackage(GOOGLE_CALENDAR_PACKAGE)
+        val targetIntent = if (context.packageManager.resolveActivity(googleIntent, 0) != null) {
+            googleIntent
+        } else {
+            baseIntent
+        }
+        if (context !is Activity) {
+            targetIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(targetIntent)
+    }.isSuccess
 
     private fun pluralDays(days: Int): String = if (days == 1) "day" else "days"
 }

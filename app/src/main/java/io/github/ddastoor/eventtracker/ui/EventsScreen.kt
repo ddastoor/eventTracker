@@ -613,6 +613,9 @@ private fun DetailPane(
                     onClick = {
                         if (event != null && type != null) {
                             val opened = if (isFuture) {
+                                if (event.calendarEventId == null) {
+                                    vm.recordPendingCalendarLink(event.id)
+                                }
                                 CalendarHelper.openAddEvent(
                                     context = ctx,
                                     type = type,

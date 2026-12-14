@@ -166,7 +166,7 @@ fun EventEditor(
     val isFuture = CalendarHelper.isFutureEvent(timestamp)
     val hasExistingLink = initial.calendarEventId != null || initial.googleTaskId != null
     val showExternalSyncCard = isFuture || hasExistingLink
-    var addToCalendar by remember { mutableStateOf(initial.calendarEventId != null) }
+    var addToCalendar by remember { mutableStateOf(initial.calendarEventId != null && calendarSyncEnabled) }
     var addToTasks by remember { mutableStateOf(initial.googleTaskId != null) }
     var note by remember { mutableStateOf(initial.note) }
     var lastAutoTemplate by remember { mutableStateOf("") }
@@ -455,8 +455,10 @@ fun EventEditor(
 
                     if (showExternalSyncCard) {
                         val calendarSubtitle = when {
-                            initial.calendarEventId != null -> "2-way sync linked with Google Calendar"
-                            calendarSyncEnabled -> "2-way sync — postponements update here too"
+                            initial.calendarEventId != null && calendarSyncEnabled ->
+                                "2-way sync linked with Google Calendar"
+                            calendarSyncEnabled ->
+                                "Opens Google Calendar (Event or Task) · auto-links for 2-way sync"
                             else -> "Open Google Calendar after saving"
                         }
                         val tasksSubtitle = when {

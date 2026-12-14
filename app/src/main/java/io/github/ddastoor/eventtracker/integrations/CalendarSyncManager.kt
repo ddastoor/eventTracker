@@ -18,14 +18,56 @@ import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.abs
 
+/** Candidate row from `CalendarContract.Events` considered for auto-linking a newly saved event. */
+data class CalendarCandidate(
+    val calendarEventId: Long,
+    val title: String,
+    val startMillis: Long,
+    val isDeleted: Boolean = false,
+)
+
 /**
  * Pure, deterministic reconciliation engine for 2-way Google Calendar and Google Tasks sync.
  */
 object ExternalScheduleReconciler {
     const val RESCHEDULE_THRESHOLD_SECONDS: Long = 60L
+    const val AUTO_LINK_MAX_DELTA_SECONDS: Long = 24L * 3600L
     private const val SCHEDULED_PREFIX = "Scheduled:"
     private val taskTimeFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("h:mm a", Locale.US)
     private val taskDateTimeFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, MMM d, yyyy '·' h:mm a", Locale.US)
+
+    /**
+     * Selects the best matching Google Calendar candidate for auto-linking an event created via
+     * the Google Calendar composer intent.
+     *
+     * Filters out deleted rows and [excludedIds], matches trimmed [typeName] case-insensitively,
+     * requires `abs(startMillis / 1000L - expectedTimestampSeconds) <= maxDeltaSeconds`, and picks
+     * the closest start time (tie-breaking by highest [CalendarCandidate.calendarEventId]).
+     */
+    fun selectBestMatchingCalendarEvent(
+        typeName: String,
+        expectedTimestampSeconds: Long,
+        candidates: List<CalendarCandidate>,
+        excludedIds: Set<Long> = emptySet(),
+        maxDeltaSeconds: Long = AUTO_LINK_MAX_DELTA_SECONDS,
+    ): CalendarCandidate? {
+        val normalizedTitle = typeName.trim()
+        if (normalizedTitle.isEmpty()) return null
+        return candidates
+            .asSequence()
+            .filter { !it.isDeleted }
+            .filter { it.calendarEventId !in excludedIds }
+            .filter { it.title.trim().equals(normalizedTitle, ignoreCase = true) }
+            .map { candidate ->
+                candidate to abs(candidate.startMillis / 1000L - expectedTimestampSeconds)
+            }
+            .filter { (_, deltaSeconds) -> deltaSeconds <= maxDeltaSeconds }
+            .minWithOrNull(
+                compareBy<Pair<CalendarCandidate, Long>> { it.second }
+                    .thenByDescending { it.first.calendarEventId },
+            )
+            ?.first
+    }
 
     /**
      * Returns the new event timestamp in epoch seconds when the linked Google Calendar event's
@@ -114,6 +156,7 @@ object ExternalScheduleReconciler {
  */
 object CalendarSyncManager {
     private const val DEFAULT_DURATION_MILLIS = 3_600_000L
+    private const val AUTO_LINK_WINDOW_MILLIS = ExternalScheduleReconciler.AUTO_LINK_MAX_DELTA_SECONDS * 1000L
 
     fun hasPermissions(context: Context): Boolean =
         ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED &&
@@ -242,6 +285,65 @@ object CalendarSyncManager {
             val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, calendarEventId)
             context.contentResolver.delete(uri, null, null) > 0
         }.getOrDefault(false)
+    }
+
+    /**
+     * Queries `CalendarContract.Events` for a non-deleted event whose title matches [typeName]
+     * and whose start time is within ±24 hours of [expectedTimestampSeconds], excluding any
+     * already-linked [excludedIds].
+     */
+    fun findMatchingCalendarEvent(
+        context: Context,
+        typeName: String,
+        expectedTimestampSeconds: Long,
+        excludedIds: Set<Long> = emptySet(),
+    ): CalendarCandidate? {
+        if (!hasPermissions(context)) return null
+        return runCatching {
+            val expectedStartMillis = expectedTimestampSeconds * 1000L
+            val minMillis = expectedStartMillis - AUTO_LINK_WINDOW_MILLIS
+            val maxMillis = expectedStartMillis + AUTO_LINK_WINDOW_MILLIS
+            val projection = arrayOf(
+                CalendarContract.Events._ID,
+                CalendarContract.Events.TITLE,
+                CalendarContract.Events.DTSTART,
+                CalendarContract.Events.DELETED,
+            )
+            val selection = "(${CalendarContract.Events.DELETED} IS NULL OR ${CalendarContract.Events.DELETED} != 1) AND " +
+                "${CalendarContract.Events.DTSTART} >= ? AND ${CalendarContract.Events.DTSTART} <= ?"
+            val selectionArgs = arrayOf(minMillis.toString(), maxMillis.toString())
+
+            val candidates = mutableListOf<CalendarCandidate>()
+            context.contentResolver.query(
+                CalendarContract.Events.CONTENT_URI,
+                projection,
+                selection,
+                selectionArgs,
+                null,
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    if (cursor.isNull(0) || cursor.isNull(2)) continue
+                    val id = cursor.getLong(0)
+                    val title = cursor.getString(1).orEmpty()
+                    val dtStart = cursor.getLong(2)
+                    val isDeleted = !cursor.isNull(3) && cursor.getInt(3) != 0
+                    candidates += CalendarCandidate(
+                        calendarEventId = id,
+                        title = title,
+                        startMillis = dtStart,
+                        isDeleted = isDeleted,
+                    )
+                }
+            }
+
+            ExternalScheduleReconciler.selectBestMatchingCalendarEvent(
+                typeName = typeName,
+                expectedTimestampSeconds = expectedTimestampSeconds,
+                candidates = candidates,
+                excludedIds = excludedIds,
+                maxDeltaSeconds = ExternalScheduleReconciler.AUTO_LINK_MAX_DELTA_SECONDS,
+            )
+        }.getOrNull()
     }
 
     /**

@@ -126,6 +126,7 @@
     </application>
 
     <queries>
+        <package android:name="com.google.android.calendar" />
         <package android:name="com.google.android.apps.tasks" />
         <intent>
             <action android:name="android.intent.action.VIEW" />
