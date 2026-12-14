@@ -9,6 +9,8 @@ import android.provider.CalendarContract
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isToggleable
@@ -20,6 +22,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.core.content.pm.ShortcutManagerCompat
@@ -58,6 +61,9 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import kotlin.math.abs
 
 class E2eTestApp : EventTrackerApp() {
@@ -223,12 +229,12 @@ class AppEndToEndTest {
         compose.onNodeWithContentDescription("Cancel").performClick()
         compose.waitForIdle()
 
-        // Sync and verify 8-col EventTypes & Events rows in FakeGoogle
+        // Sync and verify expanded EventTypes & Events rows in FakeGoogle
         runBlocking { app.container.repository.syncNow() }
         val mainId = app.mainSpreadsheetId()
         val typesTable = app.google.dump(mainId, SheetSchema.TYPES_SHEET)
         assertEquals(SheetSchema.TYPE_HEADERS, typesTable[0])
-        assertEquals(8, typesTable[1].size)
+        assertEquals(SheetSchema.TYPE_HEADERS.size, typesTable[1].size)
         assertEquals("90", typesTable[1][6])
         assertEquals("Odometer:\nCost:", typesTable[1][7])
 
@@ -467,11 +473,12 @@ class AppEndToEndTest {
         compose.onNodeWithContentDescription("Settings").performClick()
         compose.waitForIdle()
         compose.onNodeWithText("Due & overdue reminders").performScrollTo().assertIsDisplayed()
-        compose.onNode(isToggleable()).performScrollTo().performClick()
+        val remindersSwitch = isToggleable() and hasContentDescription("Due & overdue reminders")
+        compose.onNode(remindersSwitch).performScrollTo().performClick()
         compose.waitForIdle()
         assertTrue(app.container.remindersEnabled.value)
 
-        compose.onNode(isToggleable()).performClick()
+        compose.onNode(remindersSwitch).performClick()
         compose.waitForIdle()
         assertFalse(app.container.remindersEnabled.value)
 
@@ -612,5 +619,262 @@ class AppEndToEndTest {
             "Expected no 'Add to Calendar' snackbar for current/past event",
             compose.onAllNodesWithText("Add to Calendar").fetchSemanticsNodes().isEmpty(),
         )
+    }
+
+    @Test
+    fun journey10_upcomingAndExpiringSections_andFutureExcludedFromCharts() {
+        val now = nowEpochSeconds()
+        val dentist = EventType("dentist", "Dentist", 0xFF7B4FC9, "🦷", true, 100)
+        val insurance = EventType("insurance", "Car insurance", 0xFFD3455B, "🛡️", true, 100)
+        val haircut = EventType("haircut", "Haircut", 0xFF1E5AA8, "✂️", true, 100)
+        val oil = EventType("oil", "Oil change", 0xFFE08A1E, "🚗", true, 100)
+
+        val futureDentist = Event(
+            id = "e_future_dentist",
+            timestamp = now + 4 * day,
+            typeId = "dentist",
+            note = "Dr. Patel follow-up",
+        )
+        val expiringInsurance = Event(
+            id = "e_expiring_ins",
+            timestamp = now - 355 * day,
+            typeId = "insurance",
+            note = "Policy #4421",
+            expiresAt = now + 10 * day + 3600L,
+        )
+        val pastHaircut = Event(
+            id = "e_past_haircut",
+            timestamp = now - 5 * day,
+            typeId = "haircut",
+            note = "Trim with Sam",
+        )
+        val pastOil = Event(
+            id = "e_past_oil",
+            timestamp = now - 20 * day,
+            typeId = "oil",
+            note = "5W-30 synthetic",
+        )
+
+        seedAndSync(
+            types = listOf(dentist, insurance, haircut, oil),
+            events = listOf(futureDentist, expiringInsurance, pastHaircut, pastOil),
+        )
+        launchAppRoot()
+
+        // 1. HomeScreen displays "Upcoming" with future Dentist event and "Expiring soon" with Insurance event
+        compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Upcoming"))
+        compose.onNodeWithText("Upcoming").assertIsDisplayed()
+        compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Dr. Patel follow-up"))
+        compose.onNodeWithText("Dr. Patel follow-up").assertIsDisplayed()
+
+        compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Expiring soon"))
+        compose.onNodeWithText("Expiring soon").assertIsDisplayed()
+        compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Policy #4421"))
+        compose.onNodeWithText("Policy #4421").assertIsDisplayed()
+        compose.onNodeWithText("Expires in 10d").assertIsDisplayed()
+
+        // "Recent" section is shown with past events and excludes the future Dentist event
+        compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Recent"))
+        compose.onNodeWithText("Recent").assertIsDisplayed()
+        compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Trim with Sam", substring = true))
+        compose.onNodeWithText("Trim with Sam", substring = true).assertIsDisplayed()
+        assertEquals(
+            "Future Dentist event should appear only in Upcoming, not duplicated in Recent",
+            1,
+            compose.onAllNodesWithText("Dr. Patel follow-up", substring = true).fetchSemanticsNodes().size,
+        )
+
+        // 2. Navigate to Charts tab -> Dentist is the first preset so selected by default;
+        //    verify future Dentist event is NOT counted or listed in ChartsScreen.
+        compose.onNodeWithText("Charts").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Occurrences (0)").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("No events in this range.").performScrollTo().assertIsDisplayed()
+        assertTrue(
+            "Future Dentist event must be excluded from ChartsScreen",
+            compose.onAllNodesWithText("Dr. Patel follow-up", substring = true).fetchSemanticsNodes().isEmpty(),
+        )
+
+        // Switching to Haircut confirms past events still chart normally
+        compose.onNodeWithText("Haircut").performScrollTo().performClick()
+        compose.onNodeWithText("Dentist").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Occurrences (1)").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Trim with Sam").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun journey11_naturalLanguageQuickEntry_smartDateChip_autoDelta_andExpiry() {
+        val now = nowEpochSeconds()
+        val oil = EventType("oil", "Oil change", 0xFFE08A1E, "🚗", true, 100, defaultUnit = "km")
+        val dentist = EventType("dentist", "Dentist", 0xFF7B4FC9, "🦷", true, 100)
+        val earlierOil = Event(
+            id = "e_oil_prev",
+            timestamp = now - 60 * day,
+            typeId = "oil",
+            note = "First service",
+            numericValue = 42_150.0,
+            valueUnit = "km",
+        )
+        seedAndSync(types = listOf(oil, dentist), events = listOf(earlierOil))
+        launchAppRoot()
+
+        // 1. Submit "oil change 47800 km synthetic" in Home's Quick Entry bar -> logs immediately with Undo
+        compose.onNode(hasSetTextAction()).performTextInput("oil change 47800 km synthetic")
+        compose.waitForIdle()
+        compose.onNodeWithContentDescription("Submit quick log").performClick()
+
+        compose.waitUntil(5_000) { app.container.repository.snapshot.value.events.size == 2 }
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("Undo").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Undo").assertIsDisplayed()
+
+        val loggedOil = app.container.repository.snapshot.value.events.single { it.id != "e_oil_prev" }
+        assertEquals("oil", loggedOil.typeId)
+        assertEquals(47_800.0, loggedOil.numericValue!!, 1e-6)
+        assertEquals("km", loggedOil.valueUnit)
+        assertEquals("synthetic", loggedOil.note)
+
+        // Verify value + auto-delta rendered in EventsScreen
+        compose.onNodeWithText("Events").performClick()
+        compose.waitForIdle()
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("47,800 km (+5,650 km)", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onAllNodesWithText("47,800 km (+5,650 km)", substring = true).onFirst().assertIsDisplayed()
+
+        // 2. Submit "dentist tomorrow 11am Dr. Patel" in Home's Quick Entry bar ->
+        //    opens EventEditor pre-filled with Dentist, future timestamp, note, and "Also add to Calendar"
+        compose.onNodeWithText("Quick add").performClick()
+        compose.waitForIdle()
+        compose.onNode(hasSetTextAction()).performTextInput("dentist tomorrow 11am Dr. Patel")
+        compose.waitForIdle()
+        compose.onNodeWithContentDescription("Submit quick log").performClick()
+
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("New event").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNode(hasSetTextAction() and hasText("Dr. Patel")).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Also add to Calendar").performScrollTo().assertIsDisplayed()
+
+        // 3. Smart date chip in EventEditor: type "Appointment on 20 Dec at 4:30 pm" into Note ->
+        //    verify "Set to ..." chip appears, tap it to update timestamp, set +1y expiry, and Save
+        val noteField = compose.onNode(hasSetTextAction() and hasText("Dr. Patel"))
+        noteField.performScrollTo()
+        noteField.performTextReplacement("Appointment on 20 Dec at 4:30 pm")
+        compose.waitForIdle()
+
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("Set to ", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Set to ", substring = true).performScrollTo().assertIsDisplayed().performClick()
+        compose.waitForIdle()
+        assertTrue(
+            "Expected smart date chip to disappear once timestamp matches parsed date",
+            compose.onAllNodesWithText("Set to ", substring = true).fetchSemanticsNodes().isEmpty(),
+        )
+
+        compose.onNodeWithText("+1y").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Save").performClick()
+
+        compose.waitUntil(5_000) { app.container.repository.snapshot.value.events.size == 3 }
+        val savedDentist = app.container.repository.snapshot.value.events.single { it.typeId == "dentist" }
+        val localDt = Instant.ofEpochSecond(savedDentist.timestamp).atZone(ZoneId.systemDefault()).toLocalDateTime()
+        assertEquals(12, localDt.monthValue)
+        assertEquals(20, localDt.dayOfMonth)
+        assertEquals(16, localDt.hour)
+        assertEquals(30, localDt.minute)
+        assertNotNull("Expected expiry timestamp after tapping +1y chip", savedDentist.expiresAt)
+    }
+
+    @Test
+    fun journey12_cooldownGuard_starredVault_searchBanner_snoozeReceiver_andWorkspaces() {
+        val now = nowEpochSeconds()
+        val meds = EventType("meds", "Vitamins", 0xFF2E9E6A, "💊", true, 100, cooldownMinutes = 15)
+        val oil = EventType("oil", "Oil change", 0xFFE08A1E, "🚗", true, 100, defaultUnit = "km")
+        val recentMeds = Event("e_meds_now", timestamp = now - 60L, typeId = "meds", note = "Morning dose")
+        val pastOil = Event(
+            id = "e_oil_past",
+            timestamp = now - 3 * day,
+            typeId = "oil",
+            note = "Full synthetic",
+            numericValue = 45_000.0,
+            valueUnit = "km",
+        )
+        seedAndSync(types = listOf(meds, oil), events = listOf(recentMeds, pastOil))
+        launchAppRoot()
+
+        // 1. Cooldown guard: tapping a preset with cooldownMinutes = 15 logged 1m ago shows "Logged recently" dialog
+        compose.onAllNodesWithText("Vitamins").onFirst().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Logged recently").assertIsDisplayed()
+        compose.onNodeWithText("Log again").assertIsDisplayed()
+        compose.onNodeWithText("Cancel").performClick()
+        compose.waitForIdle()
+        assertEquals(2, app.container.repository.snapshot.value.events.size)
+
+        // 2. Star an event in EventsScreen and toggle "Starred" filter chip
+        compose.onNodeWithText("Events").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("1 / 2").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Star for offline vault").performClick()
+        compose.waitUntil(5_000) {
+            app.container.repository.snapshot.value.events.any { it.isStarred }
+        }
+        compose.onNodeWithText("Starred").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("1 / 1").assertIsDisplayed()
+        // Clear Starred filter before search check
+        compose.onNodeWithText("Starred").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("1 / 2").assertIsDisplayed()
+
+        // 3. Click Home's "Search events" icon, then feed eventtracker://search?q=Oil deep link ->
+        //    verify instant "Last Oil change: ..." answer banner is displayed
+        compose.onNodeWithText("Quick add").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithContentDescription("Search events").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("1 / 2").assertIsDisplayed()
+
+        incomingIntents.value = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("eventtracker://search?q=Oil"),
+        )
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("Last Oil change:", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Last Oil change:", substring = true).assertIsDisplayed()
+
+        // 4. Invoke LogEventActionReceiver with ACTION_SNOOZE_REMINDER -> snoozedUntilDay set to tomorrow
+        val expectedTomorrowEpochDay = LocalDate.now().toEpochDay() + 1L
+        LogEventActionReceiver().onReceive(
+            app,
+            Intent(LogEventActionReceiver.ACTION_SNOOZE_REMINDER).apply {
+                putExtra(LogEventActionReceiver.EXTRA_TYPE_ID, "oil")
+            },
+        )
+        assertEquals(expectedTomorrowEpochDay, app.container.reminderPrefs.snoozedUntilDay("oil"))
+
+        // 5. Open SettingsDialog -> verify "Optimize photo size" toggle and "Workspaces" section
+        compose.onNodeWithContentDescription("Settings").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Optimize photo size").performScrollTo().assertIsDisplayed()
+        assertTrue(app.container.compressPhotos.value)
+        val photoSwitch = isToggleable() and hasContentDescription("Optimize photo size")
+        compose.onNode(photoSwitch).performScrollTo().performClick()
+        compose.waitForIdle()
+        assertFalse(app.container.compressPhotos.value)
+        compose.onNode(photoSwitch).performClick()
+        compose.waitForIdle()
+        assertTrue(app.container.compressPhotos.value)
+
+        compose.onNodeWithText("Workspaces (Personal / Shared)").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Personal").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("New shared").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Join sheet").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Close").performClick()
     }
 }

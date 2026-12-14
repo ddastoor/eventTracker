@@ -9,4 +9,6 @@
     <string name="widget_empty_message">Sign in &amp; add presets in Event Tracker</string>
     <string name="widget_open_app">Open</string>
     <string name="widget_quick_log_more">+</string>
+    <string name="shortcut_search_short">When did I last?</string>
+    <string name="shortcut_search_long">Search past events</string>
 </resources>

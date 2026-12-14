@@ -38,7 +38,7 @@ data class SyncStatus(
  * offline the queue simply waits and is retried on the next sync.
  */
 class Repository(
-    private val local: LocalStore,
+    private var local: LocalStore,
     private val attachments: AttachmentStore,
     private val scope: CoroutineScope,
     private val onSyncRequested: (() -> Unit)? = null,
@@ -97,6 +97,19 @@ class Repository(
             local.saveOps(emptyList())
         }
         _status.update { it.copy(error = null) }
+    }
+
+    /** Switches the active backing store and remote backend (e.g. when changing workspaces). */
+    fun switchStore(newLocal: LocalStore, newBackend: RemoteBackend?) {
+        synchronized(lock) {
+            local = newLocal
+            backend = newBackend
+            uploaded.clear()
+            pending.value = newLocal.loadOps()
+            remote.value = newLocal.loadSnapshot()
+        }
+        _status.value = SyncStatus()
+        if (newBackend != null) requestSync()
     }
 
     /** Forgets everything stored on the device (used on sign-out). */

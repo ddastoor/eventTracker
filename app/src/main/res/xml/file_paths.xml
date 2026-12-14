@@ -2,4 +2,5 @@
 <paths>
     <cache-path name="attachments" path="attachments/" />
     <files-path name="pending" path="pending/" />
+    <files-path name="vault" path="vault/" />
 </paths>

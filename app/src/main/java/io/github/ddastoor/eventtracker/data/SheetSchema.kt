@@ -10,8 +10,8 @@ import kotlinx.serialization.json.contentOrNull
 /**
  * Layout of the two tables in the Google Sheet and conversion between rows and models.
  *
- * EventTypes: id | name | color | emoji | preset | createdAt | reminderDays | noteTemplate
- * Events:     id | timestamp | typeId | note | fileLink | fileId | fileName | fileMimeType
+ * EventTypes: id | name | color | emoji | preset | createdAt | reminderDays | noteTemplate | cooldownMinutes | defaultUnit
+ * Events:     id | timestamp | typeId | note | fileLink | fileId | fileName | fileMimeType | expiresAt | starred | value | unit
  * Shards:     seq | spreadsheetId | link | createdAt     (index of the spreadsheets holding Events)
  */
 object SheetSchema {
@@ -19,16 +19,20 @@ object SheetSchema {
     const val EVENTS_SHEET = "Events"
     const val SHARDS_SHEET = "Shards"
 
-    val TYPE_HEADERS = listOf("id", "name", "color", "emoji", "preset", "createdAt", "reminderDays", "noteTemplate")
+    val TYPE_HEADERS = listOf(
+        "id", "name", "color", "emoji", "preset", "createdAt", "reminderDays", "noteTemplate",
+        "cooldownMinutes", "defaultUnit",
+    )
     val EVENT_HEADERS = listOf(
         "id", "timestamp", "typeId", "note", "fileLink", "fileId", "fileName", "fileMimeType",
+        "expiresAt", "starred", "value", "unit",
     )
 
     val SHARD_HEADERS = listOf("seq", "spreadsheetId", "link", "createdAt")
 
-    const val TYPES_LAST_COL = "H"
+    const val TYPES_LAST_COL = "J"
     const val SHARDS_LAST_COL = "D"
-    const val EVENTS_LAST_COL = "H"
+    const val EVENTS_LAST_COL = "L"
     /** Column letters used for targeted reads. */
     const val EVENTS_TYPE_COL = "C"
     const val EVENTS_FILE_ID_COL = "F"
@@ -42,6 +46,8 @@ object SheetSchema {
         JsonPrimitive(t.createdAt),
         JsonPrimitive(t.reminderDays?.toString() ?: ""),
         JsonPrimitive(t.noteTemplate),
+        JsonPrimitive(t.cooldownMinutes?.toString() ?: ""),
+        JsonPrimitive(t.defaultUnit),
     )
 
     fun eventToRow(e: Event): List<JsonElement> {
@@ -55,6 +61,10 @@ object SheetSchema {
             JsonPrimitive(a?.fileId ?: ""),
             JsonPrimitive(a?.name ?: ""),
             JsonPrimitive(a?.mimeType ?: ""),
+            e.expiresAt?.let { JsonPrimitive(it) } ?: JsonPrimitive(""),
+            JsonPrimitive(if (e.isStarred) "true" else ""),
+            e.numericValue?.let { JsonPrimitive(it) } ?: JsonPrimitive(""),
+            JsonPrimitive(e.valueUnit),
         )
     }
 
@@ -72,6 +82,8 @@ object SheetSchema {
             createdAt = row.long(5) ?: 0,
             reminderDays = (row.str(6).trim().toIntOrNull() ?: row.long(6)?.toInt())?.takeIf { it > 0 },
             noteTemplate = row.str(7),
+            cooldownMinutes = (row.str(8).trim().toIntOrNull() ?: row.long(8)?.toInt())?.takeIf { it > 0 },
+            defaultUnit = row.str(9).trim(),
         )
     }
 
@@ -96,7 +108,22 @@ object SheetSchema {
             name = row.str(6).ifBlank { "attachment" },
             mimeType = row.str(7).ifBlank { "application/octet-stream" },
         )
-        return Event(id = id, timestamp = ts, typeId = typeId, note = row.str(3), attachment = attachment, shard = shard)
+        val expiresAt = row.long(8)?.takeIf { it > 0 }
+        val isStarred = row.bool(9) ?: false
+        val numericValue = row.str(10).trim().toDoubleOrNull()
+        val valueUnit = row.str(11).trim()
+        return Event(
+            id = id,
+            timestamp = ts,
+            typeId = typeId,
+            note = row.str(3),
+            attachment = attachment,
+            shard = shard,
+            expiresAt = expiresAt,
+            isStarred = isStarred,
+            numericValue = numericValue,
+            valueUnit = valueUnit,
+        )
     }
 
     fun parseTypes(typeRows: List<List<JsonElement>>): List<EventType> =

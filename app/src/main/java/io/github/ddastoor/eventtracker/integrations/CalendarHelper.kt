@@ -98,5 +98,35 @@ object CalendarHelper {
         return runCatching { context.startActivity(intent) }.isSuccess
     }
 
+    fun buildExpiryReminderIntent(
+        type: EventType,
+        event: Event,
+    ): Intent? {
+        val expiresAt = event.expiresAt ?: return null
+        val beginMillis = expiresAt * 1000L
+        val endMillis = (expiresAt + 3600L) * 1000L
+        val description = event.note.trim().ifBlank { "Expiry reminder from Event Tracker" }
+        return Intent(Intent.ACTION_INSERT).apply {
+            data = CalendarContract.Events.CONTENT_URI
+            putExtra(CalendarContract.Events.TITLE, "${type.name} expires")
+            putExtra(CalendarContract.Events.DESCRIPTION, description)
+            putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, beginMillis)
+            putExtra(CalendarContract.EXTRA_EVENT_END_TIME, endMillis)
+            putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, true)
+        }
+    }
+
+    fun openExpiryReminder(
+        context: Context,
+        type: EventType,
+        event: Event,
+    ): Boolean {
+        val intent = buildExpiryReminderIntent(type, event) ?: return false
+        if (context !is Activity) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching { context.startActivity(intent) }.isSuccess
+    }
+
     private fun pluralDays(days: Int): String = if (days == 1) "day" else "days"
 }

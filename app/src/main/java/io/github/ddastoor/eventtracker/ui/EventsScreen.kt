@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -23,6 +25,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
@@ -34,9 +37,12 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.OpenInFull
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Event as CalendarEventIcon
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.StarBorder
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalIconButton
@@ -76,11 +82,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.github.ddastoor.eventtracker.data.Event
+import io.github.ddastoor.eventtracker.data.EventType
 import io.github.ddastoor.eventtracker.data.Snapshot
 import io.github.ddastoor.eventtracker.data.SyncStatus
 import io.github.ddastoor.eventtracker.data.nowEpochSeconds
 import io.github.ddastoor.eventtracker.integrations.CalendarHelper
+import io.github.ddastoor.eventtracker.stats.DeltaCalculator
 import io.github.ddastoor.eventtracker.stats.DueCalculator
+import io.github.ddastoor.eventtracker.stats.EventDelta
+import io.github.ddastoor.eventtracker.stats.ExpiryCalculator
+import io.github.ddastoor.eventtracker.stats.ExpiryState
+import io.github.ddastoor.eventtracker.stats.ExpiryStatus
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.ZoneId
@@ -108,13 +120,28 @@ fun EventsScreen(
     onEdit: (Event) -> Unit,
     onDelete: (Event) -> Unit,
     onCreateType: () -> Unit,
+    deltasByEventId: Map<String, EventDelta> = emptyMap(),
+    expiryByEventId: Map<String, ExpiryStatus> = emptyMap(),
+    searchRequest: Pair<Int, String>? = null,
+    onToggleStar: (Event) -> Unit = {},
+    onAddExpiryToCalendar: (Event, EventType) -> Unit = { _, _ -> },
 ) {
     var filter by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var hasAttachmentOnly by rememberSaveable { mutableStateOf(false) }
+    var starredOnly by rememberSaveable { mutableStateOf(false) }
     var dateFilter by rememberSaveable { mutableStateOf(EventDateFilter.ALL) }
     var searchFocused by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf<Event?>(null) }
+
+    val searchFocusRequester = remember { FocusRequester() }
+    LaunchedEffect(searchRequest?.first) {
+        val req = searchRequest ?: return@LaunchedEffect
+        if (req.second.isNotBlank()) {
+            searchQuery = req.second
+        }
+        runCatching { searchFocusRequester.requestFocus() }
+    }
 
     val typesById = remember(snapshot.types) { snapshot.types.associateBy { it.id } }
     val sinceEpochSeconds = remember(dateFilter) {
@@ -127,7 +154,7 @@ fun EventsScreen(
                 .toEpochSecond()
         }
     }
-    val events = remember(snapshot.events, typesById, filter, searchQuery, hasAttachmentOnly, sinceEpochSeconds) {
+    val events = remember(snapshot.events, typesById, filter, searchQuery, hasAttachmentOnly, starredOnly, sinceEpochSeconds) {
         DueCalculator.filterEvents(
             events = snapshot.events,
             typesById = typesById,
@@ -135,6 +162,7 @@ fun EventsScreen(
             query = searchQuery,
             hasAttachmentOnly = hasAttachmentOnly,
             sinceEpochSeconds = sinceEpochSeconds,
+            starredOnly = starredOnly,
         ).sortedWith(compareByDescending<Event> { it.timestamp }.thenBy { it.id })
     }
     val rows = remember(events) {
@@ -174,7 +202,9 @@ fun EventsScreen(
     }
 
     val focus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    LaunchedEffect(Unit) {
+        if (searchRequest == null) runCatching { focus.requestFocus() }
+    }
 
     Column(
         Modifier
@@ -215,16 +245,56 @@ fun EventsScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 2.dp)
+                .focusRequester(searchFocusRequester)
                 .onFocusChanged { searchFocused = it.isFocused },
         )
         QuickFilterRow(
+            starredOnly = starredOnly,
+            onToggleStarred = { starredOnly = !starredOnly },
             hasAttachmentOnly = hasAttachmentOnly,
             onToggleAttachment = { hasAttachmentOnly = !hasAttachmentOnly },
             dateFilter = dateFilter,
             onDateFilterChange = { dateFilter = it },
         )
         TypeFilterRow(snapshot, filter) { filter = it }
-        val hasActiveFilter = filter.isNotEmpty() || searchQuery.isNotBlank() || hasAttachmentOnly || dateFilter != EventDateFilter.ALL
+        if (searchQuery.isNotBlank() && events.isNotEmpty()) {
+            val now = nowEpochSeconds()
+            val top = events.firstOrNull { it.timestamp <= now + 60L } ?: events.first()
+            val topType = typesById[top.typeId]
+            val topDelta = deltasByEventId[top.id]
+            val snippet = listOfNotNull(
+                topDelta?.let { DeltaCalculator.formatValueWithDelta(it) },
+                top.note.trim().takeIf { it.isNotEmpty() },
+            ).joinToString(" · ")
+            Surface(
+                onClick = { onSelect(top.id) },
+                color = MaterialTheme.colorScheme.primaryContainer,
+                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+            ) {
+                Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    Text(
+                        text = "Last ${topType?.name ?: "Event"}: ${Fmt.relative(top.timestamp)}",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (snippet.isNotEmpty()) {
+                        Text(
+                            text = snippet,
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+        val hasActiveFilter = filter.isNotEmpty() || searchQuery.isNotBlank() || hasAttachmentOnly || starredOnly || dateFilter != EventDateFilter.ALL
         if (events.isEmpty()) {
             PullToRefreshBox(isRefreshing = status.running, onRefresh = { vm.sync() }, modifier = Modifier.fillMaxSize()) {
                 EmptyState(
@@ -240,6 +310,7 @@ fun EventsScreen(
                             filter = emptyList()
                             searchQuery = ""
                             hasAttachmentOnly = false
+                            starredOnly = false
                             dateFilter = EventDateFilter.ALL
                         }) { Text("Clear filters") }
                     }
@@ -250,9 +321,19 @@ fun EventsScreen(
 
         val list: @Composable (Modifier) -> Unit = { m ->
             PullToRefreshBox(isRefreshing = status.running, onRefresh = { vm.sync() }, modifier = m) {
-                EventList(rows, snapshot, pendingIds, selectedId, listState, onSelect = { e ->
-                    if (e.id == selectedId) onEdit(e) else onSelect(e.id)
-                }, onLongPress = onEdit)
+                EventList(
+                    rows = rows,
+                    snapshot = snapshot,
+                    pendingIds = pendingIds,
+                    selectedId = selectedId,
+                    deltasByEventId = deltasByEventId,
+                    expiryByEventId = expiryByEventId,
+                    state = listState,
+                    onSelect = { e ->
+                        if (e.id == selectedId) onEdit(e) else onSelect(e.id)
+                    },
+                    onLongPress = onEdit,
+                )
             }
         }
         val detail: @Composable (Modifier) -> Unit = { m ->
@@ -260,10 +341,14 @@ fun EventsScreen(
                 vm = vm,
                 event = selected,
                 snapshot = snapshot,
+                delta = selected?.let { deltasByEventId[it.id] },
+                expiry = selected?.let { expiryByEventId[it.id] },
                 position = selectedIndex + 1,
                 total = events.size,
                 onUp = { move(-1) },
                 onDown = { move(1) },
+                onToggleStar = { selected?.let(onToggleStar) },
+                onAddExpiryToCalendar = onAddExpiryToCalendar,
                 onEdit = { selected?.let(onEdit) },
                 onDelete = { confirmDelete = selected },
                 modifier = m,
@@ -306,6 +391,8 @@ fun EventsScreen(
 
 @Composable
 private fun QuickFilterRow(
+    starredOnly: Boolean,
+    onToggleStarred: () -> Unit,
     hasAttachmentOnly: Boolean,
     onToggleAttachment: () -> Unit,
     dateFilter: EventDateFilter,
@@ -315,6 +402,18 @@ private fun QuickFilterRow(
         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        FilterChip(
+            selected = starredOnly,
+            onClick = onToggleStarred,
+            label = { Text("Starred") },
+            leadingIcon = {
+                Icon(
+                    if (starredOnly) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                    null,
+                    Modifier.size(16.dp),
+                )
+            },
+        )
         FilterChip(
             selected = hasAttachmentOnly,
             onClick = onToggleAttachment,
@@ -357,6 +456,8 @@ private fun EventList(
     snapshot: Snapshot,
     pendingIds: Set<String>,
     selectedId: String?,
+    deltasByEventId: Map<String, EventDelta>,
+    expiryByEventId: Map<String, ExpiryStatus>,
     state: androidx.compose.foundation.lazy.LazyListState,
     onSelect: (Event) -> Unit,
     onLongPress: (Event) -> Unit,
@@ -375,6 +476,19 @@ private fun EventList(
                     val e = r.event
                     val type = snapshot.type(e.typeId)
                     val isSelected = e.id == selectedId
+                    val delta = deltasByEventId[e.id]
+                    val expiry = expiryByEventId[e.id]
+                    val subtitle = buildString {
+                        append(Fmt.dateTime(e.timestamp))
+                        if (delta != null) {
+                            append(" · ")
+                            append(DeltaCalculator.formatValueWithDelta(delta))
+                        }
+                        if (e.note.isNotBlank()) {
+                            append(" · ")
+                            append(e.note)
+                        }
+                    }
                     Row(
                         Modifier
                             .fillMaxWidth()
@@ -393,11 +507,42 @@ private fun EventList(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                Fmt.dateTime(e.timestamp) + if (e.note.isNotBlank()) " · ${e.note}" else "",
+                                subtitle,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
+                            )
+                            if (expiry != null && (expiry.state == ExpiryState.EXPIRING_SOON || expiry.state == ExpiryState.EXPIRED)) {
+                                val isExpired = expiry.state == ExpiryState.EXPIRED
+                                val expLabel = when {
+                                    isExpired -> "Expired"
+                                    expiry.daysUntilExpiry == 0 -> "Exp today"
+                                    else -> "Exp in ${expiry.daysUntilExpiry}d"
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = if (isExpired) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.tertiaryContainer,
+                                    contentColor = if (isExpired) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onTertiaryContainer,
+                                    modifier = Modifier.padding(top = 3.dp),
+                                ) {
+                                    Text(
+                                        text = expLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp),
+                                    )
+                                }
+                            }
+                        }
+                        if (e.isStarred) {
+                            Icon(
+                                Icons.Filled.Star,
+                                "Starred",
+                                Modifier.size(16.dp).padding(end = 2.dp),
+                                tint = MaterialTheme.colorScheme.primary,
                             )
                         }
                         if (e.id in pendingIds) Icon(Icons.Filled.CloudUpload, "Not synced yet", Modifier.size(16.dp), tint = MaterialTheme.colorScheme.outline)
@@ -409,15 +554,20 @@ private fun EventList(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DetailPane(
     vm: AppViewModel,
     event: Event?,
     snapshot: Snapshot,
+    delta: EventDelta?,
+    expiry: ExpiryStatus?,
     position: Int,
     total: Int,
     onUp: () -> Unit,
     onDown: () -> Unit,
+    onToggleStar: () -> Unit,
+    onAddExpiryToCalendar: (Event, EventType) -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     modifier: Modifier,
@@ -448,6 +598,13 @@ private fun DetailPane(
                         style = MaterialTheme.typography.labelMedium,
                         maxLines = 1,
                         modifier = Modifier.padding(horizontal = 6.dp),
+                    )
+                }
+                IconButton(onClick = onToggleStar, enabled = event != null) {
+                    Icon(
+                        imageVector = if (event?.isStarred == true) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                        contentDescription = if (event?.isStarred == true) "Unstar event" else "Star for offline vault",
+                        tint = if (event?.isStarred == true) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 val isFuture = event != null && CalendarHelper.isFutureEvent(event.timestamp)
@@ -509,6 +666,69 @@ private fun DetailPane(
                     }
                 }
             }
+            val eventBadges: @Composable () -> Unit = {
+                val expiresAt = event.expiresAt
+                if (delta != null || expiresAt != null) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (delta != null) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                            ) {
+                                Text(
+                                    text = DeltaCalculator.formatValueWithDelta(delta),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                        if (expiresAt != null) {
+                            val expStatus = expiry ?: ExpiryCalculator.compute(event, nowEpochSeconds())
+                            val expSuffix = when {
+                                expStatus == null -> ""
+                                expStatus.daysUntilExpiry < 0 -> " · Expired ${-expStatus.daysUntilExpiry}d ago"
+                                expStatus.daysUntilExpiry == 0 -> " · Expires today"
+                                else -> " · in ${expStatus.daysUntilExpiry}d"
+                            }
+                            val expBg = when (expStatus?.state) {
+                                ExpiryState.EXPIRED -> MaterialTheme.colorScheme.errorContainer
+                                ExpiryState.EXPIRING_SOON -> MaterialTheme.colorScheme.tertiaryContainer
+                                else -> MaterialTheme.colorScheme.surfaceContainerHighest
+                            }
+                            val expFg = when (expStatus?.state) {
+                                ExpiryState.EXPIRED -> MaterialTheme.colorScheme.onErrorContainer
+                                ExpiryState.EXPIRING_SOON -> MaterialTheme.colorScheme.onTertiaryContainer
+                                else -> MaterialTheme.colorScheme.onSurface
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = expBg,
+                                contentColor = expFg,
+                            ) {
+                                Text(
+                                    text = "Expires ${Fmt.date(expiresAt)}$expSuffix",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                )
+                            }
+                            if (type != null) {
+                                AssistChip(
+                                    onClick = { onAddExpiryToCalendar(event, type) },
+                                    label = { Text("Add expiry to Calendar") },
+                                    leadingIcon = { Icon(Icons.Outlined.CalendarEventIcon, null, Modifier.size(16.dp)) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
             val attachmentBar: @Composable () -> Unit = {
                 if (att != null) {
                     Row(
@@ -516,13 +736,23 @@ private fun DetailPane(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(Icons.Filled.AttachFile, null, Modifier.size(16.dp))
-                        Text(
-                            att.name,
-                            style = MaterialTheme.typography.labelMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f).padding(start = 4.dp),
-                        )
+                        Column(Modifier.weight(1f).padding(start = 4.dp)) {
+                            Text(
+                                att.name,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (event.isStarred) {
+                                Text(
+                                    "Saved offline",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                         IconButton(onClick = { fullScreen = true }) { Icon(Icons.Filled.OpenInFull, "Full screen") }
                         IconButton(onClick = {
                             scope.launch {
@@ -533,6 +763,7 @@ private fun DetailPane(
                 }
             }
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                val compactThreshold = if (delta != null || event.expiresAt != null) 280.dp else 240.dp
                 when {
                     att == null -> {
                         val scrollState = rememberScrollState()
@@ -544,6 +775,7 @@ private fun DetailPane(
                                 .padding(bottom = 8.dp),
                         ) {
                             eventHeader()
+                            eventBadges()
                             if (event.note.isNotBlank()) {
                                 SmartNoteText(
                                     text = event.note,
@@ -566,7 +798,7 @@ private fun DetailPane(
                             }
                         }
                     }
-                    maxHeight < 240.dp -> {
+                    maxHeight < compactThreshold -> {
                         val scrollState = rememberScrollState()
                         LaunchedEffect(event.id) { scrollState.scrollTo(0) }
                         Column(
@@ -576,6 +808,7 @@ private fun DetailPane(
                                 .padding(bottom = 8.dp),
                         ) {
                             eventHeader()
+                            eventBadges()
                             if (event.note.isNotBlank()) {
                                 SmartNoteText(
                                     text = event.note,
@@ -597,6 +830,7 @@ private fun DetailPane(
                     else -> {
                         Column(Modifier.fillMaxSize()) {
                             eventHeader()
+                            eventBadges()
                             if (event.note.isNotBlank()) {
                                 val noteScrollState = rememberScrollState()
                                 LaunchedEffect(event.id) { noteScrollState.scrollTo(0) }

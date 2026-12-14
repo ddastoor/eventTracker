@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.ddastoor.eventtracker.BuildConfig
 import io.github.ddastoor.eventtracker.data.EventType
+import io.github.ddastoor.eventtracker.data.nowEpochSeconds
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -197,6 +198,52 @@ object Fmt {
             else -> "${"%.1f".format(n / 365.25)} years"
         }
         return if (future) "in $text" else "$text ago"
+    }
+
+    /** Human-friendly future countdown (e.g. "in 3 hours", "tomorrow", "in 4 days", "in 2 weeks", "in 3 months"). */
+    fun relativeFuture(epochSeconds: Long, nowSeconds: Long = nowEpochSeconds()): String {
+        val diff = epochSeconds - nowSeconds
+        if (diff <= 60L) return "soon"
+        val nowLocal = local(nowSeconds)
+        val targetLocal = local(epochSeconds)
+        val dayDiff = ChronoUnit.DAYS.between(nowLocal.toLocalDate(), targetLocal.toLocalDate())
+        return when {
+            dayDiff < 0L -> relative(epochSeconds, nowLocal.toLocalDate())
+            dayDiff == 0L -> {
+                val mins = (diff / 60L).coerceAtLeast(1L)
+                if (mins < 60L) {
+                    if (mins == 1L) "in 1 min" else "in $mins min"
+                } else {
+                    val hours = ((diff + 1800L) / 3600L).coerceAtLeast(1L)
+                    if (hours == 1L) "in 1 hour" else "in $hours hours"
+                }
+            }
+            dayDiff == 1L -> "tomorrow"
+            dayDiff < 14L -> "in $dayDiff days"
+            dayDiff < 45L -> {
+                val weeks = (dayDiff / 7L).coerceAtLeast(2L)
+                "in $weeks weeks"
+            }
+            dayDiff < 365L * 2L -> {
+                val months = ((dayDiff + 15L) / 30L).coerceAtLeast(2L)
+                "in $months months"
+            }
+            else -> "in ${"%.1f".format(dayDiff / 365.25)} years"
+        }
+    }
+
+    /** Short elapsed duration for duplicate-tap cooldown warnings (e.g. "just now", "4 min ago", "1 hr ago"). */
+    fun cooldownAgo(elapsedSeconds: Long): String {
+        val sec = elapsedSeconds.coerceAtLeast(0L)
+        return when {
+            sec < 60L -> "just now"
+            sec < 3600L -> "${sec / 60L} min ago"
+            else -> {
+                val hours = sec / 3600L
+                val remMin = (sec % 3600L) / 60L
+                if (remMin == 0L) "$hours hr ago" else "${hours}h ${remMin}m ago"
+            }
+        }
     }
 
     fun gap(days: Double): String = when {

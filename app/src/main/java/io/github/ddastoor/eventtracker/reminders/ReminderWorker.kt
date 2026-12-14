@@ -10,6 +10,7 @@ import io.github.ddastoor.eventtracker.EventTrackerApp
 import io.github.ddastoor.eventtracker.data.nowEpochSeconds
 import io.github.ddastoor.eventtracker.stats.DueCalculator
 import io.github.ddastoor.eventtracker.stats.DueState
+import io.github.ddastoor.eventtracker.stats.ExpiryCalculator
 import java.time.LocalDate
 import java.util.concurrent.TimeUnit
 
@@ -33,10 +34,29 @@ class ReminderWorker(
 
         for ((typeId, dueStatus) in dueByType) {
             if (dueStatus.state != DueState.DUE_SOON && dueStatus.state != DueState.OVERDUE) continue
+            if (today < prefs.snoozedUntilDay(typeId)) continue
             if (prefs.lastNotifiedDay(typeId) >= today) continue
             val type = typesById[typeId] ?: continue
             ReminderNotifications.showDueNotification(applicationContext, type, dueStatus)
             prefs.markNotified(typeId, today)
+        }
+
+        val expiring = ExpiryCalculator.expiringOrExpiredEvents(snapshot.events, now, windowDays = 30)
+        for ((event, status) in expiring) {
+            val lastNotified = prefs.lastExpiryNotifiedDay(event.id)
+            val shouldNotify = if (status.daysUntilExpiry <= 7) {
+                lastNotified < today
+            } else {
+                lastNotified == Long.MIN_VALUE || (today - lastNotified) >= 7
+            }
+            if (!shouldNotify) continue
+            ReminderNotifications.showExpiryNotification(
+                context = applicationContext,
+                type = typesById[event.typeId],
+                event = event,
+                expiryStatus = status,
+            )
+            prefs.markExpiryNotified(event.id, today)
         }
         return Result.success()
     }

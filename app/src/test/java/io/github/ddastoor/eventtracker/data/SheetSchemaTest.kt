@@ -60,7 +60,7 @@ class SheetSchemaTest {
             noteTemplate = "Odometer:\nCost:",
         )
         val row = SheetSchema.typeToRow(t)
-        assertEquals(8, row.size)
+        assertEquals(SheetSchema.TYPE_HEADERS.size, row.size)
         assertEquals("90", (row[6] as JsonPrimitive).content)
         assertEquals("Odometer:\nCost:", (row[7] as JsonPrimitive).content)
         assertEquals(t, SheetSchema.rowToType(row, 0))
@@ -85,5 +85,83 @@ class SheetSchemaTest {
         assertEquals(1700000000L, parsed.createdAt)
         assertNull(parsed.reminderDays)
         assertEquals("", parsed.noteTemplate)
+    }
+
+    @Test
+    fun `types round trip 10-column schema with cooldownMinutes and defaultUnit`() {
+        val t = EventType(
+            id = "id3",
+            name = "Car service",
+            color = 0xFF2E9E6A,
+            emoji = "🔧",
+            isPreset = true,
+            createdAt = 1_700_000_100L,
+            reminderDays = 180,
+            noteTemplate = "Odometer:\nNotes:",
+            cooldownMinutes = 15,
+            defaultUnit = "km",
+        )
+        val row = SheetSchema.typeToRow(t)
+        assertEquals(10, SheetSchema.TYPE_HEADERS.size)
+        assertEquals(10, row.size)
+        assertEquals("15", (row[8] as JsonPrimitive).content)
+        assertEquals("km", (row[9] as JsonPrimitive).content)
+        assertEquals(t, SheetSchema.rowToType(row, 0))
+    }
+
+    @Test
+    fun `events round trip 12-column schema with expiry, starred, value, and unit`() {
+        val e = Event(
+            id = "e12",
+            timestamp = 1_750_000_000L,
+            typeId = "t1",
+            note = "Annual policy",
+            attachment = Attachment("fileId123456789", "policy.pdf", "application/pdf"),
+            expiresAt = 1_781_536_000L,
+            isStarred = true,
+            numericValue = 47_800.5,
+            valueUnit = "km",
+        )
+        val row = SheetSchema.eventToRow(e)
+        assertEquals(12, SheetSchema.EVENT_HEADERS.size)
+        assertEquals(12, row.size)
+        assertEquals("1781536000", (row[8] as JsonPrimitive).content)
+        assertEquals("true", (row[9] as JsonPrimitive).content)
+        assertEquals("47800.5", (row[10] as JsonPrimitive).content)
+        assertEquals("km", (row[11] as JsonPrimitive).content)
+        assertEquals(e, SheetSchema.rowToEvent(row, setOf("t1"), emptyMap()))
+    }
+
+    @Test
+    fun `legacy 6-column types and 8-column events parse with safe defaults for new fields`() {
+        val legacyTypeRow = listOf(
+            JsonPrimitive("legacy_type"),
+            JsonPrimitive("Haircut"),
+            JsonPrimitive("#1E5AA8"),
+            JsonPrimitive("✂️"),
+            JsonPrimitive(true),
+            JsonPrimitive(1_700_000_000L),
+        )
+        val parsedType = SheetSchema.rowToType(legacyTypeRow, 0)!!
+        assertNull(parsedType.cooldownMinutes)
+        assertEquals("", parsedType.defaultUnit)
+
+        val legacyEventRow = listOf(
+            JsonPrimitive("legacy_ev"),
+            JsonPrimitive(1_700_000_500L),
+            JsonPrimitive("legacy_type"),
+            JsonPrimitive("Regular trim"),
+            JsonPrimitive("https://drive.google.com/file/d/legacyFile12345/view"),
+            JsonPrimitive("legacyFile12345"),
+            JsonPrimitive("receipt.jpg"),
+            JsonPrimitive("image/jpeg"),
+        )
+        val parsedEvent = SheetSchema.rowToEvent(legacyEventRow, setOf("legacy_type"), emptyMap())!!
+        assertEquals("legacy_ev", parsedEvent.id)
+        assertEquals("legacyFile12345", parsedEvent.attachment?.fileId)
+        assertNull(parsedEvent.expiresAt)
+        assertEquals(false, parsedEvent.isStarred)
+        assertNull(parsedEvent.numericValue)
+        assertEquals("", parsedEvent.valueUnit)
     }
 }

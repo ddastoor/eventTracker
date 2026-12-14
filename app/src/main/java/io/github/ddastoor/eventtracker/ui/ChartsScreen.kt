@@ -81,6 +81,8 @@ import com.patrykandpatrick.vico.core.common.data.ExtraStore
 import com.patrykandpatrick.vico.core.common.shape.CorneredShape
 import io.github.ddastoor.eventtracker.data.Event
 import io.github.ddastoor.eventtracker.data.Snapshot
+import io.github.ddastoor.eventtracker.data.nowEpochSeconds
+import io.github.ddastoor.eventtracker.stats.DueCalculator
 import io.github.ddastoor.eventtracker.stats.FrequencyData
 import io.github.ddastoor.eventtracker.stats.Period
 import io.github.ddastoor.eventtracker.stats.Stats
@@ -137,7 +139,7 @@ fun ChartsScreen(snapshot: Snapshot, onOpenEvent: (String) -> Unit) {
         PeriodOption.MONTHS -> Period.Months(customN)
     }
     val selectedEvents = remember(snapshot.events, selectedTypes) {
-        snapshot.events.filter { it.typeId in selectedTypes }
+        DueCalculator.pastEvents(snapshot.events, nowEpochSeconds()).filter { it.typeId in selectedTypes }
     }
     val (from, to) = remember(rangeOption, selectedEvents, customFrom, customTo) {
         val first = selectedEvents.minOfOrNull { Stats.toDate(it.timestamp, zone) }

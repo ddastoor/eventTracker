@@ -92,13 +92,15 @@ fun TypesScreen(
                     val n = counts[t.id] ?: 0
                     val countLabel = if (n == 1) "1 event" else "$n events"
                     val reminderSuffix = t.reminderDays?.takeIf { it > 0 }?.let { " · every ${it}d" } ?: ""
+                    val unitSuffix = t.defaultUnit.trim().takeIf { it.isNotEmpty() }?.let { " · unit: $it" } ?: ""
+                    val cooldownSuffix = t.cooldownMinutes?.takeIf { it > 0 }?.let { " · ${it}m guard" } ?: ""
                     val due = dueByTypeId[t.id]
                     val dueSuffix = when (due?.state) {
                         DueState.OVERDUE -> " · Overdue ${-due.daysUntilDue}d"
                         DueState.DUE_SOON -> if (due.daysUntilDue == 0) " · Due today" else " · Due in ${due.daysUntilDue}d"
                         else -> ""
                     }
-                    Text(countLabel + reminderSuffix + dueSuffix, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(countLabel + reminderSuffix + unitSuffix + cooldownSuffix + dueSuffix, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 },
                 trailingContent = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -147,6 +149,8 @@ fun TypeEditor(
     var color by remember { mutableStateOf(initial.color) }
     var preset by remember { mutableStateOf(initial.isPreset) }
     var reminderDaysText by remember { mutableStateOf(initial.reminderDays?.toString().orEmpty()) }
+    var cooldownText by remember { mutableStateOf(initial.cooldownMinutes?.toString().orEmpty()) }
+    var defaultUnit by remember { mutableStateOf(initial.defaultUnit) }
     var noteTemplate by remember { mutableStateOf(initial.noteTemplate) }
     var confirmDelete by remember { mutableStateOf(false) }
 
@@ -155,6 +159,9 @@ fun TypeEditor(
     val trimmedReminder = reminderDaysText.trim()
     val parsedReminderDays = if (trimmedReminder.isEmpty()) null else trimmedReminder.toIntOrNull()
     val reminderError = trimmedReminder.isNotEmpty() && (parsedReminderDays == null || parsedReminderDays <= 0)
+    val trimmedCooldown = cooldownText.trim()
+    val parsedCooldown = if (trimmedCooldown.isEmpty()) null else trimmedCooldown.toIntOrNull()
+    val cooldownError = trimmedCooldown.isNotEmpty() && (parsedCooldown == null || parsedCooldown <= 0)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -233,6 +240,32 @@ fun TypeEditor(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
+                    value = cooldownText,
+                    onValueChange = { input -> cooldownText = input.filter { it.isDigit() }.take(4) },
+                    label = { Text("Duplicate guard cooldown (min)") },
+                    placeholder = { Text("Optional") },
+                    singleLine = true,
+                    isError = cooldownError,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    supportingText = {
+                        if (cooldownError) {
+                            Text("Enter a positive number of minutes")
+                        } else {
+                            Text("Warn if tapped again within N min")
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = defaultUnit,
+                    onValueChange = { defaultUnit = it.take(16) },
+                    label = { Text("Default metric unit (optional)") },
+                    placeholder = { Text("e.g. km, ₹, kg") },
+                    singleLine = true,
+                    supportingText = { Text("Used for auto-delta calculations") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
                     value = noteTemplate,
                     onValueChange = { noteTemplate = it },
                     label = { Text("Default note template") },
@@ -262,7 +295,7 @@ fun TypeEditor(
         },
         confirmButton = {
             Button(
-                enabled = trimmed.isNotEmpty() && !duplicate && !reminderError,
+                enabled = trimmed.isNotEmpty() && !duplicate && !reminderError && !cooldownError,
                 onClick = {
                     onSave(
                         initial.copy(
@@ -274,6 +307,8 @@ fun TypeEditor(
                             createdAt = if (isNew) nowEpochSeconds() else initial.createdAt,
                             reminderDays = parsedReminderDays,
                             noteTemplate = noteTemplate.trimEnd(),
+                            cooldownMinutes = parsedCooldown,
+                            defaultUnit = defaultUnit.trim(),
                         ),
                     )
                 },

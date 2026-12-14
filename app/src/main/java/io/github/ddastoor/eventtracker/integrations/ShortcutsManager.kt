@@ -15,16 +15,20 @@ import androidx.core.graphics.createBitmap
 import androidx.core.graphics.drawable.IconCompat
 import androidx.core.net.toUri
 import io.github.ddastoor.eventtracker.MainActivity
+import io.github.ddastoor.eventtracker.R
 import io.github.ddastoor.eventtracker.data.EventType
 import io.github.ddastoor.eventtracker.data.Snapshot
 
 /** Manages Android dynamic launcher shortcuts, Direct Share targets, and pinned preset shortcuts. */
 object ShortcutsManager {
     const val SHORTCUT_PREFIX = "preset_"
+    const val SEARCH_SHORTCUT_ID = "quick_search"
     const val SHARE_CATEGORY = "io.github.ddastoor.eventtracker.category.SHARE_TARGET"
 
     private const val MAX_DYNAMIC_SHORTCUTS = 4
+    private const val MAX_PRESET_SHORTCUTS = MAX_DYNAMIC_SHORTCUTS - 1
     private const val ICON_SIZE_PX = 96
+    private const val SEARCH_BADGE_COLOR = 0xFF1E5AA8.toInt()
 
     fun refreshDynamicShortcuts(context: Context, snapshot: Snapshot) {
         val lastTimestampByType = HashMap<String, Long>()
@@ -44,10 +48,13 @@ object ShortcutsManager {
                     .thenByDescending { countByType[it.id] ?: 0 }
                     .thenBy { it.name.lowercase() },
             )
-            .take(MAX_DYNAMIC_SHORTCUTS)
+            .take(MAX_PRESET_SHORTCUTS)
 
-        val shortcuts = topPresets.map { type ->
-            buildShortcutInfo(context, type, includeShareCategory = true)
+        val shortcuts = buildList(topPresets.size + 1) {
+            add(buildSearchShortcut(context))
+            topPresets.forEach { type ->
+                add(buildShortcutInfo(context, type, includeShareCategory = true))
+            }
         }
 
         runCatching {
@@ -61,6 +68,59 @@ object ShortcutsManager {
             val shortcut = buildShortcutInfo(context, type, includeShareCategory = false)
             ShortcutManagerCompat.requestPinShortcut(context, shortcut, null)
         }.getOrDefault(false)
+    }
+
+    private fun buildSearchShortcut(context: Context): ShortcutInfoCompat {
+        val intent = Intent(
+            Intent.ACTION_VIEW,
+            "eventtracker://search".toUri(),
+            context,
+            MainActivity::class.java,
+        )
+        val shortLabel = runCatching { context.getString(R.string.shortcut_search_short) }
+            .getOrDefault("When did I last?")
+        val longLabel = runCatching { context.getString(R.string.shortcut_search_long) }
+            .getOrDefault("Search past events")
+
+        return ShortcutInfoCompat.Builder(context, SEARCH_SHORTCUT_ID)
+            .setShortLabel(shortLabel)
+            .setLongLabel(longLabel)
+            .setIcon(buildSearchBadgeIcon())
+            .setIntent(intent)
+            .build()
+    }
+
+    private fun buildSearchBadgeIcon(): IconCompat {
+        val bitmap = createBitmap(ICON_SIZE_PX, ICON_SIZE_PX, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val center = ICON_SIZE_PX / 2f
+        val radius = center - 4f
+
+        val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = SEARCH_BADGE_COLOR
+        }
+        canvas.drawCircle(center, center, radius, circlePaint)
+
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.WHITE
+            strokeWidth = 7f
+            strokeCap = Paint.Cap.ROUND
+        }
+        val lensCenterX = center - 5f
+        val lensCenterY = center - 5f
+        val lensRadius = 17f
+        canvas.drawCircle(lensCenterX, lensCenterY, lensRadius, strokePaint)
+        canvas.drawLine(
+            lensCenterX + 12f,
+            lensCenterY + 12f,
+            center + 21f,
+            center + 21f,
+            strokePaint,
+        )
+
+        return IconCompat.createWithBitmap(bitmap)
     }
 
     private fun buildShortcutInfo(

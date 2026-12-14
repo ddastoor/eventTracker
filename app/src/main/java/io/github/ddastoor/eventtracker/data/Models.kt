@@ -21,6 +21,10 @@ data class EventType(
     val reminderDays: Int? = null,
     /** Optional default note template pre-filled when logging this event type. */
     val noteTemplate: String = "",
+    /** Optional duplicate-log cooldown guard in minutes; null disables the guard. */
+    val cooldownMinutes: Int? = null,
+    /** Optional default numeric unit (e.g. "km", "kg", "₹") for readings under this type. */
+    val defaultUnit: String = "",
 ) {
     companion object {
         val DEFAULT_COLORS: List<Long> = listOf(
@@ -65,6 +69,14 @@ data class Event(
      * that have not been written yet. Only a lookup hint, never written to the sheet.
      */
     val shard: String = "",
+    /** Optional expiry/warranty/renewal date in epoch seconds. */
+    val expiresAt: Long? = null,
+    /** When true, the event is starred and its attachment is kept offline in the vault. */
+    val isStarred: Boolean = false,
+    /** Optional numeric measurement/reading (e.g. odometer, cost, weight). */
+    val numericValue: Double? = null,
+    /** Optional unit for [numericValue] (e.g. "km", "₹", "kg"). */
+    val valueUnit: String = "",
 )
 
 /** Everything the app knows about: both tables. */

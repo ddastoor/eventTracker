@@ -76,4 +76,23 @@ class DeepLinkParserTest {
         assertEquals(DeepLinkParser.DeepLinkAction(typeQuery = "Oil & filter change", note = "", openEditor = false), parsed)
         assertEquals(type, DeepLinkParser.resolveType(listOf(type), parsed!!.typeQuery))
     }
+
+    @Test
+    fun `parseRawSearchUrl parses bare search and query parameter variants`() {
+        assertEquals(
+            DeepLinkParser.SearchDeepLink(query = ""),
+            DeepLinkParser.parseRawSearchUrl("eventtracker://search"),
+        )
+        assertEquals(
+            DeepLinkParser.SearchDeepLink(query = "AC service"),
+            DeepLinkParser.parseRawSearchUrl("eventtracker://search?q=AC+service"),
+        )
+        assertEquals(
+            DeepLinkParser.SearchDeepLink(query = "Oil change"),
+            DeepLinkParser.parseRawSearchUrl("eventtracker://search?query=Oil%20change"),
+        )
+        assertNull(DeepLinkParser.parseRawSearchUrl("eventtracker://log?type=Haircut"))
+        assertNull(DeepLinkParser.parseRawSearchUrl("https://search?q=AC"))
+        assertNull(DeepLinkParser.parseRawSearchUrl(""))
+    }
 }

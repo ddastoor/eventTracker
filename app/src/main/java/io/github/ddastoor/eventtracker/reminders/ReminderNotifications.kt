@@ -18,6 +18,8 @@ import io.github.ddastoor.eventtracker.data.Event
 import io.github.ddastoor.eventtracker.data.EventType
 import io.github.ddastoor.eventtracker.stats.DueState
 import io.github.ddastoor.eventtracker.stats.DueStatus
+import io.github.ddastoor.eventtracker.stats.ExpiryState
+import io.github.ddastoor.eventtracker.stats.ExpiryStatus
 
 object ReminderNotifications {
     const val CHANNEL_REMINDERS = "reminders"
@@ -30,7 +32,7 @@ object ReminderNotifications {
             "Event reminders",
             NotificationManager.IMPORTANCE_DEFAULT,
         ).apply {
-            description = "Reminders when a tracked event is due or overdue"
+            description = "Reminders when a tracked event is due, overdue, or expiring soon"
         }
         val quickLogChannel = NotificationChannel(
             CHANNEL_QUICK_LOG,
@@ -83,6 +85,18 @@ object ReminderNotifications {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        val snoozeIntent = Intent(context, LogEventActionReceiver::class.java).apply {
+            action = LogEventActionReceiver.ACTION_SNOOZE_REMINDER
+            putExtra(LogEventActionReceiver.EXTRA_TYPE_ID, type.id)
+            putExtra(LogEventActionReceiver.EXTRA_NOTIFICATION_ID, notificationId)
+        }
+        val snoozePending = PendingIntent.getBroadcast(
+            context,
+            notificationId + 2,
+            snoozeIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
         val title = formatTypeLabel(type)
         val body = when {
             dueStatus.state == DueState.OVERDUE -> {
@@ -100,6 +114,53 @@ object ReminderNotifications {
             .setContentIntent(openPending)
             .setAutoCancel(true)
             .addAction(0, "Log now", logPending)
+            .addAction(0, "Snooze 1d", snoozePending)
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(context).notify(notificationId, notification)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun showExpiryNotification(
+        context: Context,
+        type: EventType?,
+        event: Event,
+        expiryStatus: ExpiryStatus,
+    ) {
+        if (!canNotify(context)) return
+        ensureChannels(context)
+
+        val notificationId = expiryNotificationId(event.id)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPending = PendingIntent.getActivity(
+            context,
+            notificationId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val title = type?.let(::formatTypeLabel) ?: "Event expiry"
+        val statusText = when {
+            expiryStatus.state == ExpiryState.EXPIRED -> {
+                val ago = -expiryStatus.daysUntilExpiry
+                "Expired $ago ${pluralDays(ago)} ago"
+            }
+            expiryStatus.daysUntilExpiry == 0 -> "Expires today"
+            else -> "Expires in ${expiryStatus.daysUntilExpiry} ${pluralDays(expiryStatus.daysUntilExpiry)}"
+        }
+        val snippet = event.note.lineSequence().firstOrNull()?.trim().orEmpty()
+        val body = if (snippet.isNotEmpty()) "$statusText · $snippet" else statusText
+
+        val notification = NotificationCompat.Builder(context, CHANNEL_REMINDERS)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setContentIntent(openPending)
+            .setAutoCancel(true)
             .build()
 
         runCatching {
@@ -158,6 +219,8 @@ object ReminderNotifications {
     }
 
     private fun dueNotificationId(typeId: String): Int = 10_000 + (typeId.hashCode() and 0x7FFF)
+
+    private fun expiryNotificationId(eventId: String): Int = 30_000 + (eventId.hashCode() and 0x7FFF)
 
     private fun quickLogNotificationId(eventId: String): Int = 50_000 + (eventId.hashCode() and 0x7FFF)
 
