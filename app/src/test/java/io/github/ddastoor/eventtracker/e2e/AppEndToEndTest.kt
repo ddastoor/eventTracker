@@ -619,6 +619,44 @@ class AppEndToEndTest {
             "Expected no 'Add to Calendar' snackbar for current/past event",
             compose.onAllNodesWithText("Add to Calendar").fetchSemanticsNodes().isEmpty(),
         )
+
+        // 6. Even with 2-way Calendar sync ON and Calendar permissions granted, saving an UNLINKED
+        //    future event with "Also add to Calendar" ON still launches the pre-filled Google Calendar
+        //    ACTION_INSERT composer (with exact title, note, begin, and end time) and records it for auto-linking.
+        Shadows.shadowOf(app).grantPermissions(
+            Manifest.permission.READ_CALENDAR,
+            Manifest.permission.WRITE_CALENDAR,
+        )
+        app.container.setCalendarSyncEnabled(true)
+        while (Shadows.shadowOf(app).nextStartedActivity != null) { /* drain prior intents */ }
+
+        compose.onNodeWithContentDescription("Previous (newer) event").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("1 / 3").assertIsDisplayed()
+
+        compose.onNodeWithContentDescription("Edit event").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Also add to Calendar").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Opens Google Calendar (Event or Task) · auto-links for 2-way sync")
+            .performScrollTo()
+            .assertIsDisplayed()
+        compose.onNodeWithText("Also add to Calendar").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Save").performClick()
+        compose.waitForIdle()
+
+        val twoWayComposerIntent = Shadows.shadowOf(app).nextStartedActivity
+        assertNotNull("Expected pre-filled Calendar ACTION_INSERT intent even when calendarSyncEnabled=true", twoWayComposerIntent)
+        assertEquals(Intent.ACTION_INSERT, twoWayComposerIntent!!.action)
+        assertEquals(CalendarContract.Events.CONTENT_URI, twoWayComposerIntent.data)
+        assertEquals("Dentist", twoWayComposerIntent.getStringExtra(CalendarContract.Events.TITLE))
+        assertEquals("Teeth cleaning", twoWayComposerIntent.getStringExtra(CalendarContract.Events.DESCRIPTION))
+        assertEquals(futureTimestamp * 1000L, twoWayComposerIntent.getLongExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, -1L))
+        assertEquals((futureTimestamp + 3600L) * 1000L, twoWayComposerIntent.getLongExtra(CalendarContract.EXTRA_EVENT_END_TIME, -1L))
+        assertTrue(
+            "Expected unlinked event id to be queued for Calendar auto-linking",
+            "e_future" in app.container.pendingCalendarLinkIds(),
+        )
     }
 
     @Test

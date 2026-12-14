@@ -631,6 +631,39 @@ class TwoWaySyncScreenshotTest {
         compose.waitForIdle()
         compose.onNode(isDialog()).captureRoboImage("$OUT/settings_two_way_sync.png")
     }
+
+    @Test
+    fun eventEditorCalendarAutoLinkComposer() {
+        val app = RuntimeEnvironment.getApplication() as EverydayConvenienceSeededApp
+        val vm = AppViewModel(app)
+        val snap = app.container.repository.snapshot.value
+        val draft = EventDraft(
+            id = null,
+            typeId = "dentist",
+            timestamp = nowEpochSeconds() + 4 * 86_400L,
+            note = "Semi-annual checkup with Dr. Patel",
+            attachment = null,
+        )
+        compose.setContent {
+            EventTrackerTheme {
+                EventEditor(
+                    vm = vm,
+                    initial = draft,
+                    types = snap.types,
+                    onDismiss = {},
+                    onSave = {},
+                    onDelete = {},
+                    allEvents = snap.events,
+                    calendarSyncEnabled = true,
+                    tasksSyncEnabled = true,
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Also add to Calendar").performClick()
+        compose.waitForIdle()
+        compose.onNode(isDialog()).captureRoboImage("$OUT/event_editor_calendar_autolink.png")
+    }
 }
 
 @RunWith(RobolectricTestRunner::class)
@@ -678,5 +711,43 @@ class NarrowTwoWaySyncScreenshotTest {
         compose.onNodeWithText("Also add to Calendar").performScrollTo()
         compose.waitForIdle()
         compose.onNode(isDialog()).captureRoboImage("$OUT/narrow_editor_two_way_sync.png")
+    }
+
+    @Test
+    fun narrowEventEditorCalendarAutoLinkAtLargeFontScale() {
+        val app = RuntimeEnvironment.getApplication() as EverydayConvenienceSeededApp
+        val vm = AppViewModel(app)
+        val snap = app.container.repository.snapshot.value
+        val draft = EventDraft(
+            id = null,
+            typeId = "dentist",
+            timestamp = nowEpochSeconds() + 4 * 86_400L,
+            note = "Semi-annual checkup with Dr. Patel",
+            attachment = null,
+        )
+        compose.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(
+                LocalDensity provides Density(density = baseDensity.density, fontScale = 1.3f),
+            ) {
+                EventTrackerTheme {
+                    EventEditor(
+                        vm = vm,
+                        initial = draft,
+                        types = snap.types,
+                        onDismiss = {},
+                        onSave = {},
+                        onDelete = {},
+                        allEvents = snap.events,
+                        calendarSyncEnabled = true,
+                        tasksSyncEnabled = true,
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Also add to Calendar").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNode(isDialog()).captureRoboImage("$OUT/narrow_editor_calendar_autolink.png")
     }
 }

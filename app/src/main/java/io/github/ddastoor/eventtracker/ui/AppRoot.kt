@@ -392,6 +392,9 @@ fun MainScreen(
                         }
                     },
                     onOpenCalendarForEvent = { event, type ->
+                        if (calendarSyncEnabled && event.calendarEventId == null) {
+                            vm.recordPendingCalendarLink(event.id)
+                        }
                         if (!CalendarHelper.openAddEvent(ctx, type, event)) {
                             Toast.makeText(ctx, "No calendar app available", Toast.LENGTH_SHORT).show()
                         }
@@ -450,6 +453,9 @@ fun MainScreen(
                 futureCalendarSnackbarJob?.cancel()
                 futureCalendarSnackbarJob = null
                 snackbar.currentSnackbarData?.dismiss()
+                if (calendarSyncEnabled && event.calendarEventId == null) {
+                    vm.recordPendingCalendarLink(event.id)
+                }
                 if (!CalendarHelper.openAddEvent(ctx, type, event)) {
                     Toast.makeText(ctx, "No calendar app available", Toast.LENGTH_SHORT).show()
                 }
@@ -531,6 +537,9 @@ fun MainScreen(
                                     duration = SnackbarDuration.Long,
                                 )
                                 if (r == SnackbarResult.ActionPerformed) {
+                                    if (calendarSyncEnabled && event.calendarEventId == null) {
+                                        vm.recordPendingCalendarLink(event.id)
+                                    }
                                     if (!CalendarHelper.openAddEvent(ctx, type, event)) {
                                         Toast.makeText(ctx, "No calendar app available", Toast.LENGTH_SHORT).show()
                                     }
@@ -737,7 +746,7 @@ private fun SettingsDialog(
                     Column(Modifier.weight(1f)) {
                         Text("2-way Google Calendar sync", style = MaterialTheme.typography.bodyLarge)
                         Text(
-                            "Syncs future events & pulls postponements from Google Calendar",
+                            "Auto-links Calendar events & pulls postponements from Google Calendar",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

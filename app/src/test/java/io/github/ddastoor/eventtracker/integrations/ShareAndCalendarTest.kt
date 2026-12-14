@@ -180,4 +180,52 @@ class ShareAndCalendarTest {
         assertEquals((expiryTs + 3600L) * 1000L, intent.getLongExtra(CalendarContract.EXTRA_EVENT_END_TIME, -1L))
         assertTrue(intent.getBooleanExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, false))
     }
+
+    @Test
+    fun `CalendarHelper openAddEvent prefers Google Calendar when installed and falls back generically otherwise`() {
+        val app = org.robolectric.RuntimeEnvironment.getApplication()
+        val shadowApp = org.robolectric.Shadows.shadowOf(app)
+        while (shadowApp.nextStartedActivity != null) { /* drain */ }
+
+        val type = EventType(id = "dentist", name = "Dentist")
+        val futureTime = now + 2 * day
+        val event = Event(id = "e_pref", timestamp = futureTime, typeId = "dentist", note = "Checkup")
+
+        // 1. Without Google Calendar registered, falls back to generic ACTION_INSERT (no package set)
+        assertTrue(CalendarHelper.openAddEvent(app, type, event))
+        val fallback = shadowApp.nextStartedActivity
+        assertNotNull(fallback)
+        assertEquals(Intent.ACTION_INSERT, fallback!!.action)
+        assertEquals(CalendarContract.Events.CONTENT_URI, fallback.data)
+        assertNull(fallback.`package`)
+        assertEquals("Dentist", fallback.getStringExtra(CalendarContract.Events.TITLE))
+
+        // 2. When Google Calendar handles ACTION_INSERT, targets com.google.android.calendar directly
+        val shadowPm = org.robolectric.Shadows.shadowOf(app.packageManager)
+        val googleComponent = android.content.ComponentName(
+            CalendarHelper.GOOGLE_CALENDAR_PACKAGE,
+            "com.android.calendar.EditEventActivity",
+        )
+        shadowPm.addActivityIfNotPresent(googleComponent)
+        shadowPm.addIntentFilterForActivity(
+            googleComponent,
+            android.content.IntentFilter(Intent.ACTION_INSERT).apply {
+                addCategory(Intent.CATEGORY_DEFAULT)
+                addDataScheme("content")
+                addDataAuthority(CalendarContract.AUTHORITY, null)
+                addDataPath("/events", android.os.PatternMatcher.PATTERN_PREFIX)
+            },
+        )
+
+        assertTrue(CalendarHelper.openAddEvent(app, type, event))
+        val googleLaunched = shadowApp.nextStartedActivity
+        assertNotNull(googleLaunched)
+        assertEquals(Intent.ACTION_INSERT, googleLaunched!!.action)
+        assertEquals(CalendarContract.Events.CONTENT_URI, googleLaunched.data)
+        assertEquals(CalendarHelper.GOOGLE_CALENDAR_PACKAGE, googleLaunched.`package`)
+        assertEquals("Dentist", googleLaunched.getStringExtra(CalendarContract.Events.TITLE))
+        assertEquals("Checkup", googleLaunched.getStringExtra(CalendarContract.Events.DESCRIPTION))
+        assertEquals(futureTime * 1000L, googleLaunched.getLongExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, -1L))
+        assertEquals((futureTime + 3600L) * 1000L, googleLaunched.getLongExtra(CalendarContract.EXTRA_EVENT_END_TIME, -1L))
+    }
 }
