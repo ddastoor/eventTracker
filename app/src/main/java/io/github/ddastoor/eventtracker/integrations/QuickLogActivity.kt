@@ -29,16 +29,20 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -97,6 +101,7 @@ class QuickLogActivity : ComponentActivity() {
                         finish()
                     },
                     onDismiss = { finish() },
+                    checkDuplicateCooldownSeconds = { container.checkDuplicateCooldownSeconds(it) },
                 )
             }
         }
@@ -109,7 +114,10 @@ internal fun QuickLogSheet(
     onLog: (EventType) -> Unit,
     onOpenApp: () -> Unit,
     onDismiss: () -> Unit,
+    checkDuplicateCooldownSeconds: (String) -> Long? = { null },
 ) {
+    var pendingDuplicate by remember { mutableStateOf<Pair<EventType, Long>?>(null) }
+
     Box(modifier = Modifier.fillMaxSize()) {
         Box(
             modifier = Modifier
@@ -205,11 +213,59 @@ internal fun QuickLogSheet(
                         contentPadding = PaddingValues(bottom = 8.dp),
                     ) {
                         items(presets, key = { it.id }) { type ->
-                            QuickLogPresetTile(type = type, onClick = { onLog(type) })
+                            QuickLogPresetTile(
+                                type = type,
+                                onClick = {
+                                    val elapsedSec = checkDuplicateCooldownSeconds(type.id)
+                                    if (elapsedSec != null) {
+                                        pendingDuplicate = type to elapsedSec
+                                    } else {
+                                        onLog(type)
+                                    }
+                                },
+                            )
                         }
                     }
                 }
             }
+        }
+    }
+
+    pendingDuplicate?.let { (type, elapsedSec) ->
+        AlertDialog(
+            onDismissRequest = { pendingDuplicate = null },
+            title = { Text("Logged recently") },
+            text = {
+                Text("${type.name} was logged ${formatElapsed(elapsedSec)} ago. Log it again?")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDuplicate = null
+                        onLog(type)
+                    },
+                ) {
+                    Text("Log again")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDuplicate = null }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+}
+
+private fun formatElapsed(seconds: Long): String {
+    val clamped = seconds.coerceAtLeast(0L)
+    return when {
+        clamped < 60L -> "${clamped}s"
+        clamped < 3600L -> "${clamped / 60L}m"
+        else -> {
+            val hours = clamped / 3600L
+            val mins = (clamped % 3600L) / 60L
+            if (mins == 0L) "${hours}h" else "${hours}h ${mins}m"
         }
     }
 }

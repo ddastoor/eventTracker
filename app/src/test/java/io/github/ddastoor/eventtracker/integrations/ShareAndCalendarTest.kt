@@ -154,4 +154,30 @@ class ShareAndCalendarTest {
         val fallbackIntent = CalendarHelper.buildAddEventIntent(type, eventWithoutNote)
         assertEquals("Logged in Event Tracker", fallbackIntent.getStringExtra(CalendarContract.Events.DESCRIPTION))
     }
+
+    @Test
+    fun `CalendarHelper buildExpiryReminderIntent returns null without expiry and all-day intent when set`() {
+        val type = EventType(id = "ins", name = "Car insurance")
+        val withoutExpiry = Event(id = "e1", timestamp = now, typeId = "ins", note = "No expiry")
+        assertNull(CalendarHelper.buildExpiryReminderIntent(type, withoutExpiry))
+
+        val expiryTs = now + 10 * day
+        val withExpiry = Event(
+            id = "e2",
+            timestamp = now - 355 * day,
+            typeId = "ins",
+            note = "Policy #9988",
+            expiresAt = expiryTs,
+        )
+        val intent = CalendarHelper.buildExpiryReminderIntent(type, withExpiry)
+        assertNotNull(intent)
+        intent!!
+        assertEquals(Intent.ACTION_INSERT, intent.action)
+        assertEquals(CalendarContract.Events.CONTENT_URI, intent.data)
+        assertEquals("Car insurance expires", intent.getStringExtra(CalendarContract.Events.TITLE))
+        assertEquals("Policy #9988", intent.getStringExtra(CalendarContract.Events.DESCRIPTION))
+        assertEquals(expiryTs * 1000L, intent.getLongExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, -1L))
+        assertEquals((expiryTs + 3600L) * 1000L, intent.getLongExtra(CalendarContract.EXTRA_EVENT_END_TIME, -1L))
+        assertTrue(intent.getBooleanExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, false))
+    }
 }

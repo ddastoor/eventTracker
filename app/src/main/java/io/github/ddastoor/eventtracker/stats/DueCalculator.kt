@@ -28,9 +28,24 @@ data class DueStatus(
  */
 object DueCalculator {
     private const val SECONDS_PER_DAY = 86_400L
+    private const val FUTURE_GRACE_SECONDS = 60L
+
+    fun pastEvents(events: List<Event>, nowEpochSeconds: Long): List<Event> =
+        events.filter { it.timestamp <= nowEpochSeconds + FUTURE_GRACE_SECONDS }
+
+    fun upcomingEvents(events: List<Event>, nowEpochSeconds: Long): List<Event> =
+        events.filter { it.timestamp > nowEpochSeconds + FUTURE_GRACE_SECONDS }
+            .sortedBy { it.timestamp }
+
+    fun recentEvents(events: List<Event>, nowEpochSeconds: Long, limit: Int = 10): List<Event> =
+        events.filter { it.timestamp <= nowEpochSeconds + FUTURE_GRACE_SECONDS }
+            .sortedByDescending { it.timestamp }
+            .take(limit)
 
     fun compute(type: EventType, events: List<Event>, nowEpochSeconds: Long): DueStatus? {
-        val typeEvents = events.filter { it.typeId == type.id }.sortedBy { it.timestamp }
+        val typeEvents = events
+            .filter { it.typeId == type.id && it.timestamp <= nowEpochSeconds + FUTURE_GRACE_SECONDS }
+            .sortedBy { it.timestamp }
         if (typeEvents.isEmpty()) return null
 
         val customDays = type.reminderDays?.takeIf { it > 0 }
@@ -83,7 +98,7 @@ object DueCalculator {
             ?: type.reminderDays?.takeIf { it > 0 }
             ?: 30
         val base = events.asSequence()
-            .filter { it.typeId == type.id }
+            .filter { it.typeId == type.id && it.timestamp <= nowEpochSeconds + FUTURE_GRACE_SECONDS }
             .maxOfOrNull { it.timestamp }
             ?: nowEpochSeconds
         val candidate = base + intervalDays * SECONDS_PER_DAY
@@ -96,6 +111,25 @@ object DueCalculator {
             .maxByOrNull { it.timestamp }
             ?.note
 
+    /**
+     * Checks whether [typeId] was already logged within [cooldownMinutes] before [nowEpochSeconds].
+     * Returns elapsed seconds `>= 0` if inside the cooldown window, or `null` otherwise.
+     */
+    fun recentDuplicateSeconds(
+        events: List<Event>,
+        typeId: String,
+        nowEpochSeconds: Long,
+        cooldownMinutes: Int?,
+    ): Long? {
+        if (cooldownMinutes == null || cooldownMinutes <= 0) return null
+        val last = events.asSequence()
+            .filter { it.typeId == typeId && it.timestamp <= nowEpochSeconds }
+            .maxByOrNull { it.timestamp }
+            ?: return null
+        val elapsed = nowEpochSeconds - last.timestamp
+        return if (elapsed in 0 until cooldownMinutes * 60L) elapsed else null
+    }
+
     fun filterEvents(
         events: List<Event>,
         typesById: Map<String, EventType>,
@@ -103,12 +137,14 @@ object DueCalculator {
         query: String,
         hasAttachmentOnly: Boolean,
         sinceEpochSeconds: Long?,
+        starredOnly: Boolean = false,
     ): List<Event> {
         val typeFilter = if (selectedTypeIds is Set<String>) selectedTypeIds else selectedTypeIds.toSet()
         val q = query.trim()
         return events.filter { event ->
             if (typeFilter.isNotEmpty() && event.typeId !in typeFilter) return@filter false
             if (hasAttachmentOnly && event.attachment == null) return@filter false
+            if (starredOnly && !event.isStarred) return@filter false
             if (sinceEpochSeconds != null && event.timestamp < sinceEpochSeconds) return@filter false
             if (q.isNotEmpty()) {
                 val matchesNote = event.note.contains(q, ignoreCase = true)

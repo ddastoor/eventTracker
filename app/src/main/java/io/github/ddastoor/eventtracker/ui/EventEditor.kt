@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AttachFile
@@ -34,9 +35,11 @@ import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.DocumentScanner
 import androidx.compose.material.icons.outlined.Event as CalendarEventIcon
 import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -65,6 +68,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -79,9 +83,13 @@ import io.github.ddastoor.eventtracker.data.EventType
 import io.github.ddastoor.eventtracker.data.newId
 import io.github.ddastoor.eventtracker.data.nowEpochSeconds
 import io.github.ddastoor.eventtracker.integrations.CalendarHelper
+import io.github.ddastoor.eventtracker.integrations.TextDateParser
 import io.github.ddastoor.eventtracker.stats.DueCalculator
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.abs
 
 /** What the event editor starts from: a new event (id == null) or an existing one. */
 data class EventDraft(
@@ -91,10 +99,25 @@ data class EventDraft(
     val note: String,
     val attachment: Attachment?,
     val shard: String = "",
+    val expiresAt: Long? = null,
+    val isStarred: Boolean = false,
+    val numericValue: Double? = null,
+    val valueUnit: String = "",
 ) {
     companion object {
         fun new(typeId: String?) = EventDraft(null, typeId, nowEpochSeconds(), "", null)
-        fun from(e: Event) = EventDraft(e.id, e.typeId, e.timestamp, e.note, e.attachment, e.shard)
+        fun from(e: Event) = EventDraft(
+            id = e.id,
+            typeId = e.typeId,
+            timestamp = e.timestamp,
+            note = e.note,
+            attachment = e.attachment,
+            shard = e.shard,
+            expiresAt = e.expiresAt,
+            isStarred = e.isStarred,
+            numericValue = e.numericValue,
+            valueUnit = e.valueUnit,
+        )
     }
 }
 
@@ -135,13 +158,37 @@ fun EventEditor(
     var addToCalendar by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf(initial.note) }
     var lastAutoTemplate by remember { mutableStateOf("") }
+    var valueText by remember {
+        mutableStateOf(
+            initial.numericValue?.let { v ->
+                if (v % 1.0 == 0.0) v.toLong().toString() else v.toString()
+            }.orEmpty(),
+        )
+    }
+    var valueUnit by remember { mutableStateOf(initial.valueUnit) }
+    var lastAutoUnit by remember { mutableStateOf("") }
+    var expiresAt by remember { mutableStateOf(initial.expiresAt) }
+    var isStarred by remember { mutableStateOf(initial.isStarred) }
     var attachment by remember { mutableStateOf(initial.attachment) }
     var importing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var pickDate by remember { mutableStateOf(false) }
     var pickTime by remember { mutableStateOf(false) }
+    var pickExpiryDate by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var photoTarget by remember { mutableStateOf<Pair<Attachment, File>?>(null) }
+
+    val trimmedValue = valueText.trim().replace(",", "")
+    val parsedNumericValue = if (trimmedValue.isEmpty()) null else trimmedValue.toDoubleOrNull()
+    val valueError = trimmedValue.isNotEmpty() && parsedNumericValue == null
+
+    val exifTs = remember(attachment) {
+        val a = attachment
+        if (a != null && a.isImage) vm.readAttachmentExifTimestamp(a) else null
+    }
+    val detectedNoteDate = remember(note) {
+        if (note.isBlank()) null else TextDateParser.parse(note, nowEpochSeconds())
+    }
 
     LaunchedEffect(isFuture) {
         if (!isFuture && addToCalendar) addToCalendar = false
@@ -151,7 +198,7 @@ fun EventEditor(
         typeId?.let { DueCalculator.lastNoteForType(allEvents, it) }
     }
 
-    // Auto-fill note template when creating a new event and switching to a type with a template.
+    // Auto-fill note template and default unit when creating a new event and switching types.
     LaunchedEffect(typeId) {
         if (initial.id != null) return@LaunchedEffect
         val selectedType = types.firstOrNull { it.id == typeId } ?: return@LaunchedEffect
@@ -159,6 +206,11 @@ fun EventEditor(
         if (note.isBlank() || note == lastAutoTemplate) {
             note = template
             lastAutoTemplate = template
+        }
+        val defaultUnit = selectedType.defaultUnit
+        if (valueUnit.isBlank() || valueUnit == lastAutoUnit) {
+            valueUnit = defaultUnit
+            lastAutoUnit = defaultUnit
         }
     }
 
@@ -192,7 +244,18 @@ fun EventEditor(
     val takePhoto = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
         val target = photoTarget ?: return@rememberLauncherForActivityResult
         photoTarget = null
-        if (ok && target.second.length() > 0) setAttachment(target.first) else vm.discardLocalAttachment(target.first)
+        if (ok && target.second.length() > 0) {
+            importing = true
+            scope.launch {
+                withContext(Dispatchers.IO) {
+                    runCatching { vm.optimizePhotoIfEnabled(target.first) }
+                }
+                setAttachment(target.first)
+                importing = false
+            }
+        } else {
+            vm.discardLocalAttachment(target.first)
+        }
     }
     val dictateLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
         if (res.resultCode == Activity.RESULT_OK) {
@@ -227,7 +290,7 @@ fun EventEditor(
                     title = { Text(if (initial.id == null) "New event" else "Edit event") },
                     actions = {
                         TextButton(
-                            enabled = typeId != null && !importing,
+                            enabled = typeId != null && !importing && !valueError,
                             onClick = {
                                 val savedEvent = Event(
                                     id = initial.id ?: newId(),
@@ -236,6 +299,10 @@ fun EventEditor(
                                     note = note.trim(),
                                     attachment = attachment,
                                     shard = initial.shard,
+                                    expiresAt = expiresAt,
+                                    isStarred = isStarred,
+                                    numericValue = parsedNumericValue,
+                                    valueUnit = if (parsedNumericValue != null) valueUnit.trim() else "",
                                 )
                                 val selectedType = types.firstOrNull { it.id == savedEvent.typeId }
                                 val shouldAddToCalendar = isFuture && addToCalendar && selectedType != null
@@ -328,6 +395,42 @@ fun EventEditor(
                         }
                     }
 
+                    val showExifChip = exifTs != null && abs(exifTs - timestamp) > 120L
+                    val showNoteDateChip = detectedNoteDate != null && abs(detectedNoteDate.epochSeconds - timestamp) > 120L
+                    if (showExifChip || showNoteDateChip) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (showExifChip) {
+                                val photoTime = exifTs!!
+                                AssistChip(
+                                    onClick = { dateTime = Fmt.local(photoTime) },
+                                    label = {
+                                        Text(
+                                            "Use photo time (${Fmt.dateTime(photoTime)})",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    },
+                                )
+                            }
+                            if (showNoteDateChip) {
+                                val noteTime = detectedNoteDate!!.epochSeconds
+                                AssistChip(
+                                    onClick = { dateTime = Fmt.local(noteTime) },
+                                    label = {
+                                        Text(
+                                            "Set to ${Fmt.dateTime(noteTime)}",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                    }
+
                     if (isFuture) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
@@ -412,6 +515,31 @@ fun EventEditor(
                         modifier = Modifier.fillMaxWidth(),
                     )
 
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = valueText,
+                            onValueChange = { input ->
+                                valueText = input.filter { it.isDigit() || it == '.' || it == '-' || it == ',' }.take(16)
+                            },
+                            label = { Text("Value (optional)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            singleLine = true,
+                            isError = valueError,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier.weight(1.3f),
+                        )
+                        OutlinedTextField(
+                            value = valueUnit,
+                            onValueChange = { valueUnit = it.take(16) },
+                            label = { Text("Unit", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            placeholder = { Text("km, ₹…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            singleLine = true,
+                            modifier = Modifier.weight(0.7f),
+                        )
+                    }
+
                     Text("File (optional)", style = MaterialTheme.typography.labelLarge)
                     val a = attachment
                     when {
@@ -478,6 +606,83 @@ fun EventEditor(
                         }
                     }
 
+                    Text("Expires on (optional)", style = MaterialTheme.typography.labelLarge)
+                    expiresAt?.let { exp ->
+                        Text(
+                            text = Fmt.date(exp),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        AssistChip(
+                            onClick = { expiresAt = Fmt.toEpoch(dateTime.toLocalDate().plusMonths(6).atTime(9, 0)) },
+                            label = { Text("+6m") },
+                        )
+                        AssistChip(
+                            onClick = { expiresAt = Fmt.toEpoch(dateTime.toLocalDate().plusYears(1).atTime(9, 0)) },
+                            label = { Text("+1y") },
+                        )
+                        AssistChip(
+                            onClick = { expiresAt = Fmt.toEpoch(dateTime.toLocalDate().plusYears(2).atTime(9, 0)) },
+                            label = { Text("+2y") },
+                        )
+                        AssistChip(
+                            onClick = { pickExpiryDate = true },
+                            label = { Text("Pick date") },
+                        )
+                        if (expiresAt != null) {
+                            AssistChip(
+                                onClick = { expiresAt = null },
+                                label = { Text("Clear") },
+                            )
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        tonalElevation = 1.dp,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .toggleable(
+                                    value = isStarred,
+                                    role = Role.Switch,
+                                    onValueChange = { isStarred = it },
+                                )
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (isStarred) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                                contentDescription = null,
+                                tint = if (isStarred) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(22.dp),
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    text = "Star & keep attachment offline",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                )
+                                Text(
+                                    text = "Pin this event and keep its file available offline",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = isStarred,
+                                onCheckedChange = null,
+                            )
+                        }
+                    }
+
                     if (initial.id != null) {
                         Spacer(Modifier.height(8.dp))
                         TextButton(onClick = { confirmDelete = true }) {
@@ -494,6 +699,14 @@ fun EventEditor(
     }
     if (pickTime) {
         TimePickDialog(dateTime.hour, dateTime.minute, onPicked = { h, m -> dateTime = dateTime.withHour(h).withMinute(m).withSecond(0) }, onDismiss = { pickTime = false })
+    }
+    if (pickExpiryDate) {
+        val initialExpiryDate = expiresAt?.let { Fmt.local(it).toLocalDate() } ?: dateTime.toLocalDate().plusYears(1)
+        DatePickDialog(
+            initial = initialExpiryDate,
+            onPicked = { d -> expiresAt = Fmt.toEpoch(d.atTime(9, 0)) },
+            onDismiss = { pickExpiryDate = false },
+        )
     }
     if (confirmDelete && initial.id != null) {
         ConfirmDialog(

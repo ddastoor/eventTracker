@@ -37,9 +37,9 @@
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data
-                    android:scheme="eventtracker"
-                    android:host="log" />
+                <data android:scheme="eventtracker" />
+                <data android:host="log" />
+                <data android:host="search" />
             </intent-filter>
 
             <meta-data

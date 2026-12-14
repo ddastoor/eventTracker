@@ -1,6 +1,8 @@
 package io.github.ddastoor.eventtracker.ui
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -19,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ShowChart
 import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Category
@@ -26,16 +29,18 @@ import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.ShowChart
 import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -43,6 +48,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
@@ -64,17 +70,23 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.ddastoor.eventtracker.BuildConfig
+import io.github.ddastoor.eventtracker.data.Event
 import io.github.ddastoor.eventtracker.data.EventType
 import io.github.ddastoor.eventtracker.data.SyncStatus
+import io.github.ddastoor.eventtracker.data.Workspace
+import io.github.ddastoor.eventtracker.data.newId
 import io.github.ddastoor.eventtracker.data.nowEpochSeconds
 import io.github.ddastoor.eventtracker.integrations.CalendarHelper
 import io.github.ddastoor.eventtracker.integrations.DeepLinkParser
+import io.github.ddastoor.eventtracker.integrations.NaturalLanguageParser
 import io.github.ddastoor.eventtracker.integrations.ShareHelper
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -84,7 +96,7 @@ import kotlinx.coroutines.launch
 enum class Tab(val label: String, val title: String, val icon: ImageVector) {
     Home("Quick add", "Event Tracker", Icons.Filled.TouchApp),
     Events("Events", "Events", Icons.AutoMirrored.Filled.ViewList),
-    Charts("Charts", "Charts", Icons.Filled.ShowChart),
+    Charts("Charts", "Charts", Icons.AutoMirrored.Filled.ShowChart),
     Types("Types", "Event types", Icons.Filled.Category),
 }
 
@@ -120,11 +132,17 @@ fun MainScreen(
     val pendingOps by vm.pendingOps.collectAsStateWithLifecycle()
     val pendingIds by vm.pendingIds.collectAsStateWithLifecycle()
     val dueByTypeId by vm.dueByTypeId.collectAsStateWithLifecycle()
+    val deltasByEventId by vm.deltasByEventId.collectAsStateWithLifecycle()
+    val expiryByEventId by vm.expiryByEventId.collectAsStateWithLifecycle()
     val remindersEnabled by vm.remindersEnabled.collectAsStateWithLifecycle()
+    val compressPhotos by vm.compressPhotos.collectAsStateWithLifecycle()
+    val workspaces by vm.workspaces.collectAsStateWithLifecycle()
+    val activeWorkspace by vm.activeWorkspace.collectAsStateWithLifecycle()
     val incomingIntent by incomingIntents.collectAsStateWithLifecycle()
 
     var tab by rememberSaveable { mutableStateOf(Tab.Home) }
     var selectedEventId by rememberSaveable { mutableStateOf<String?>(null) }
+    var searchRequest by remember { mutableStateOf<Pair<Int, String>?>(null) }
     var eventDraft by remember { mutableStateOf<EventDraft?>(null) }
     var typeDraft by remember { mutableStateOf<EventType?>(null) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
@@ -138,6 +156,12 @@ fun MainScreen(
 
     fun newType() {
         typeDraft = EventType(id = "", name = "", color = EventType.DEFAULT_COLORS[snapshot.types.size % EventType.DEFAULT_COLORS.size])
+    }
+
+    fun openSearch(query: String = "") {
+        val nextSeq = (searchRequest?.first ?: 0) + 1
+        searchRequest = nextSeq to query
+        tab = Tab.Events
     }
 
     LaunchedEffect(incomingIntent, snapshot.types.isNotEmpty(), status.running) {
@@ -162,6 +186,13 @@ fun MainScreen(
                 note = note,
                 attachment = imported,
             )
+            onIntentConsumed()
+            return@LaunchedEffect
+        }
+
+        val searchAction = DeepLinkParser.parseSearch(intent.data)
+        if (searchAction != null) {
+            openSearch(searchAction.query)
             onIntentConsumed()
             return@LaunchedEffect
         }
@@ -207,7 +238,7 @@ fun MainScreen(
                     if (tab == Tab.Home) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
                                 text = tab.title,
@@ -226,6 +257,11 @@ fun MainScreen(
                     }
                 },
                 actions = {
+                    if (tab == Tab.Home) {
+                        IconButton(onClick = { openSearch() }) {
+                            Icon(Icons.Outlined.Search, "Search events")
+                        }
+                    }
                     if (tab == Tab.Events && snapshot.types.isNotEmpty()) {
                         IconButton(onClick = { eventDraft = EventDraft.new(null) }) { Icon(Icons.Filled.Add, "Add event") }
                     }
@@ -290,6 +326,50 @@ fun MainScreen(
                     onCreateType = { newType() },
                     onManageTypes = { tab = Tab.Types },
                     dueByTypeId = dueByTypeId,
+                    expiryByEventId = expiryByEventId,
+                    activeWorkspaceName = activeWorkspace.name.takeIf { activeWorkspace.id != Workspace.PERSONAL_ID },
+                    onNaturalLanguageSubmit = { text ->
+                        val now = nowEpochSeconds()
+                        val parsed = NaturalLanguageParser.parse(text, snapshot.types, now)
+                        val matchedType = parsed.type
+                        val isFuture = parsed.timestamp != null && CalendarHelper.isFutureEvent(parsed.timestamp, now)
+                        if (matchedType != null && !isFuture && vm.checkDuplicateCooldownSeconds(matchedType.id) == null) {
+                            val event = Event(
+                                id = newId(),
+                                timestamp = parsed.timestamp ?: now,
+                                typeId = matchedType.id,
+                                note = parsed.note,
+                                numericValue = parsed.numericValue,
+                                valueUnit = parsed.valueUnit,
+                            )
+                            vm.saveEvent(event)
+                            scope.launch {
+                                snackbar.currentSnackbarData?.dismiss()
+                                val r = snackbar.showSnackbar(
+                                    "Logged ${matchedType.name}",
+                                    actionLabel = "Undo",
+                                    duration = SnackbarDuration.Short,
+                                )
+                                if (r == SnackbarResult.ActionPerformed) vm.deleteEvent(event.id)
+                            }
+                        } else {
+                            eventDraft = EventDraft(
+                                id = null,
+                                typeId = matchedType?.id,
+                                timestamp = parsed.timestamp ?: now,
+                                note = parsed.note,
+                                attachment = null,
+                                numericValue = parsed.numericValue,
+                                valueUnit = parsed.valueUnit,
+                            )
+                        }
+                    },
+                    onOpenCalendarForEvent = { event, type ->
+                        if (!CalendarHelper.openAddEvent(ctx, type, event)) {
+                            Toast.makeText(ctx, "No calendar app available", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    checkDuplicateCooldownSeconds = { vm.checkDuplicateCooldownSeconds(it) },
                 )
                 Tab.Events -> EventsScreen(
                     vm = vm,
@@ -301,6 +381,15 @@ fun MainScreen(
                     onEdit = { eventDraft = EventDraft.from(it) },
                     onDelete = { vm.deleteEvent(it.id) },
                     onCreateType = { newType() },
+                    deltasByEventId = deltasByEventId,
+                    expiryByEventId = expiryByEventId,
+                    searchRequest = searchRequest,
+                    onToggleStar = { vm.toggleStar(it) },
+                    onAddExpiryToCalendar = { event, type ->
+                        if (!CalendarHelper.openExpiryReminder(ctx, type, event)) {
+                            Toast.makeText(ctx, "No calendar app available", Toast.LENGTH_SHORT).show()
+                        }
+                    },
                 )
                 Tab.Charts -> ChartsScreen(
                     snapshot = snapshot,
@@ -383,6 +472,9 @@ fun MainScreen(
             status = status,
             pendingCount = pendingOps.size,
             remindersEnabled = remindersEnabled,
+            compressPhotos = compressPhotos,
+            workspaces = workspaces,
+            activeWorkspace = activeWorkspace,
             onDismiss = { showSettings = false },
         )
     }
@@ -441,11 +533,19 @@ private fun SettingsDialog(
     status: SyncStatus,
     pendingCount: Int,
     remindersEnabled: Boolean,
+    compressPhotos: Boolean,
+    workspaces: List<Workspace>,
+    activeWorkspace: Workspace,
     onDismiss: () -> Unit,
 ) {
     val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
     var confirmSignOut by remember { mutableStateOf(false) }
     var confirmDiscard by remember { mutableStateOf(false) }
+    var showCreateWorkspace by remember { mutableStateOf(false) }
+    var showJoinWorkspace by remember { mutableStateOf(false) }
+    var confirmRemoveWorkspace by remember { mutableStateOf<Workspace?>(null) }
+    var createdWorkspaceResult by remember { mutableStateOf<Pair<Workspace, String>?>(null) }
     val requestNotificationPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
@@ -517,7 +617,53 @@ private fun SettingsDialog(
                                 vm.setRemindersEnabled(checked)
                             }
                         },
+                        modifier = Modifier.semantics { contentDescription = "Due & overdue reminders" },
                     )
+                }
+                HorizontalDivider()
+                Text("Photos", style = MaterialTheme.typography.labelMedium)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Optimize photo size", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            "Shrink large photos before Drive upload",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = compressPhotos,
+                        onCheckedChange = { vm.setCompressPhotos(it) },
+                        modifier = Modifier.semantics { contentDescription = "Optimize photo size" },
+                    )
+                }
+                HorizontalDivider()
+                Text("Workspaces (Personal / Shared)", style = MaterialTheme.typography.labelMedium)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    workspaces.forEach { ws ->
+                        FilterChip(
+                            selected = ws.id == activeWorkspace.id,
+                            onClick = { vm.switchWorkspace(ws.id) },
+                            label = { Text(ws.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        )
+                    }
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(onClick = { showCreateWorkspace = true }) { Text("New shared") }
+                    OutlinedButton(onClick = { showJoinWorkspace = true }) { Text("Join sheet") }
+                    if (activeWorkspace.id != Workspace.PERSONAL_ID) {
+                        OutlinedButton(onClick = { confirmRemoveWorkspace = activeWorkspace }) { Text("Remove") }
+                    }
                 }
                 HorizontalDivider()
                 Text("App", style = MaterialTheme.typography.labelMedium)
@@ -545,6 +691,140 @@ private fun SettingsDialog(
             confirmLabel = "Discard",
             onConfirm = { vm.discardPending() },
             onDismiss = { confirmDiscard = false },
+        )
+    }
+    if (showCreateWorkspace) {
+        var wsName by remember { mutableStateOf("") }
+        var creating by remember { mutableStateOf(false) }
+        var createError by remember { mutableStateOf<String?>(null) }
+        AlertDialog(
+            onDismissRequest = { if (!creating) showCreateWorkspace = false },
+            title = { Text("New shared workspace") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Creates a shared Google Sheet in your Drive that family or teammates can join.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = wsName,
+                        onValueChange = { wsName = it; createError = null },
+                        label = { Text("Workspace name") },
+                        placeholder = { Text("e.g. Family") },
+                        singleLine = true,
+                        enabled = !creating,
+                        isError = createError != null,
+                        supportingText = { createError?.let { Text(it) } },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = wsName.trim().isNotEmpty() && !creating,
+                    onClick = {
+                        creating = true
+                        createError = null
+                        scope.launch {
+                            runCatching { vm.createSharedWorkspace(wsName.trim()) }
+                                .onSuccess { result ->
+                                    creating = false
+                                    showCreateWorkspace = false
+                                    createdWorkspaceResult = result
+                                }
+                                .onFailure {
+                                    creating = false
+                                    createError = it.message ?: "Could not create shared workspace"
+                                }
+                        }
+                    },
+                ) { Text(if (creating) "Creating…" else "Create") }
+            },
+            dismissButton = {
+                TextButton(enabled = !creating, onClick = { showCreateWorkspace = false }) { Text("Cancel") }
+            },
+        )
+    }
+    createdWorkspaceResult?.let { (ws, url) ->
+        AlertDialog(
+            onDismissRequest = { createdWorkspaceResult = null },
+            title = { Text("Shared workspace created") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "“${ws.name}” is now active. Share its Google Sheet with others so they can join with its link.",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(onClick = { ctx.openUrl(url) }) { Text("Open Sheet") }
+                        OutlinedButton(onClick = {
+                            ctx.getSystemService(ClipboardManager::class.java)
+                                ?.setPrimaryClip(ClipData.newPlainText("Shared Sheet link", url))
+                            Toast.makeText(ctx, "Sheet link copied", Toast.LENGTH_SHORT).show()
+                        }) { Text("Copy link") }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { createdWorkspaceResult = null }) { Text("Done") } },
+        )
+    }
+    if (showJoinWorkspace) {
+        var joinName by remember { mutableStateOf("") }
+        var joinInput by remember { mutableStateOf("") }
+        var joinError by remember { mutableStateOf<String?>(null) }
+        AlertDialog(
+            onDismissRequest = { showJoinWorkspace = false },
+            title = { Text("Join shared sheet") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = joinName,
+                        onValueChange = { joinName = it },
+                        label = { Text("Workspace name") },
+                        placeholder = { Text("e.g. Family") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = joinInput,
+                        onValueChange = { joinInput = it; joinError = null },
+                        label = { Text("Google Sheet URL or ID") },
+                        placeholder = { Text("https://docs.google.com/spreadsheets/d/…") },
+                        minLines = 2,
+                        isError = joinError != null,
+                        supportingText = { joinError?.let { Text(it) } },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = joinInput.trim().isNotEmpty(),
+                    onClick = {
+                        val joined = vm.joinSharedWorkspace(joinName.trim(), joinInput.trim())
+                        if (joined != null) {
+                            showJoinWorkspace = false
+                            Toast.makeText(ctx, "Switched to ${joined.name}", Toast.LENGTH_SHORT).show()
+                        } else {
+                            joinError = "Enter a valid Google Sheets URL or spreadsheet ID"
+                        }
+                    },
+                ) { Text("Join") }
+            },
+            dismissButton = { TextButton(onClick = { showJoinWorkspace = false }) { Text("Cancel") } },
+        )
+    }
+    confirmRemoveWorkspace?.let { ws ->
+        ConfirmDialog(
+            title = "Remove “${ws.name}”?",
+            text = "This removes the workspace from this phone. The shared Google Sheet in Drive is not deleted.",
+            confirmLabel = "Remove",
+            onConfirm = { vm.removeWorkspace(ws.id) },
+            onDismiss = { confirmRemoveWorkspace = null },
         )
     }
 }

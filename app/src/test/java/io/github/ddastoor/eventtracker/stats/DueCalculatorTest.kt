@@ -186,4 +186,67 @@ class DueCalculatorTest {
         // Since epoch seconds cutoff
         assertEquals(listOf("e3", "e2"), DueCalculator.filterEvents(all, types, emptySet(), "", false, now - 30 * day).map { it.id })
     }
+
+    @Test
+    fun `future events are excluded from compute, pastEvents, and recentEvents, and ordered ascending in upcomingEvents`() {
+        val t = type(id = "dentist", name = "Dentist", reminderDays = 30)
+        val pastOld = event("p1", daysAgo = 40, typeId = "dentist")
+        val pastRecent = event("p2", daysAgo = 5, typeId = "dentist")
+        val futureLater = Event(id = "f2", timestamp = now + 10 * day, typeId = "dentist")
+        val futureSooner = Event(id = "f1", timestamp = now + 2 * day, typeId = "dentist")
+        val mixed = listOf(futureLater, pastOld, futureSooner, pastRecent)
+
+        // pastEvents excludes future events
+        assertEquals(setOf("p1", "p2"), DueCalculator.pastEvents(mixed, now).map { it.id }.toSet())
+
+        // upcomingEvents returns only future events in ascending chronological order
+        assertEquals(listOf("f1", "f2"), DueCalculator.upcomingEvents(mixed, now).map { it.id })
+
+        // recentEvents excludes future events and sorts newest-first
+        assertEquals(listOf("p2", "p1"), DueCalculator.recentEvents(mixed, now).map { it.id })
+
+        // compute ignores future events (uses pastRecent at 5d ago, so daysSinceLast == 5, not 0)
+        val status = DueCalculator.compute(t, mixed, now)!!
+        assertEquals(pastRecent.timestamp, status.lastTimestamp)
+        assertEquals(5, status.daysSinceLast)
+        assertEquals(25, status.daysUntilDue)
+
+        // Only future events -> compute returns null
+        assertNull(DueCalculator.compute(t, listOf(futureSooner, futureLater), now))
+    }
+
+    @Test
+    fun `recentDuplicateSeconds detects hits inside cooldown and returns null outside cooldown`() {
+        val recentEvent = Event(id = "e1", timestamp = now - 120L, typeId = "t1") // 2 minutes ago
+        val oldEvent = Event(id = "e2", timestamp = now - 20 * 60L, typeId = "t2") // 20 minutes ago
+        val futureEvent = Event(id = "e3", timestamp = now + 300L, typeId = "t3")
+        val events = listOf(recentEvent, oldEvent, futureEvent)
+
+        // Inside 15-minute cooldown
+        assertEquals(120L, DueCalculator.recentDuplicateSeconds(events, "t1", now, cooldownMinutes = 15))
+        // Outside 15-minute cooldown
+        assertNull(DueCalculator.recentDuplicateSeconds(events, "t2", now, cooldownMinutes = 15))
+        // Future event does not trigger cooldown
+        assertNull(DueCalculator.recentDuplicateSeconds(events, "t3", now, cooldownMinutes = 15))
+        // Disabled / null / non-positive cooldown returns null
+        assertNull(DueCalculator.recentDuplicateSeconds(events, "t1", now, cooldownMinutes = null))
+        assertNull(DueCalculator.recentDuplicateSeconds(events, "t1", now, cooldownMinutes = 0))
+    }
+
+    @Test
+    fun `filterEvents supports starredOnly filter`() {
+        val types = mapOf("t1" to type("t1", "Insurance"), "t2" to type("t2", "Haircut"))
+        val starred = Event("s1", timestamp = now - 10 * day, typeId = "t1", note = "Policy doc", isStarred = true)
+        val unstarred = Event("u1", timestamp = now - 2 * day, typeId = "t2", note = "Trim", isStarred = false)
+        val all = listOf(starred, unstarred)
+
+        assertEquals(
+            listOf("s1"),
+            DueCalculator.filterEvents(all, types, emptySet(), "", false, null, starredOnly = true).map { it.id },
+        )
+        assertEquals(
+            listOf("u1", "s1"),
+            DueCalculator.filterEvents(all, types, emptySet(), "", false, null, starredOnly = false).map { it.id },
+        )
+    }
 }

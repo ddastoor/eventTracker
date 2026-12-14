@@ -82,7 +82,7 @@ class StatusWidgetProvider : AppWidgetProvider() {
             val dueMap = DueCalculator.computeAll(snapshot, now)
 
             val lastTimestampByType = HashMap<String, Long>()
-            for (event in snapshot.events) {
+            for (event in DueCalculator.pastEvents(snapshot.events, now)) {
                 val prev = lastTimestampByType[event.typeId]
                 if (prev == null || event.timestamp > prev) {
                     lastTimestampByType[event.typeId] = event.timestamp

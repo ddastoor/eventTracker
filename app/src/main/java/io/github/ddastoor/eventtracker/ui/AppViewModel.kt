@@ -10,10 +10,15 @@ import io.github.ddastoor.eventtracker.data.Attachment
 import io.github.ddastoor.eventtracker.data.Event
 import io.github.ddastoor.eventtracker.data.EventType
 import io.github.ddastoor.eventtracker.data.Op
+import io.github.ddastoor.eventtracker.data.Workspace
 import io.github.ddastoor.eventtracker.data.newId
 import io.github.ddastoor.eventtracker.data.nowEpochSeconds
+import io.github.ddastoor.eventtracker.stats.DeltaCalculator
 import io.github.ddastoor.eventtracker.stats.DueCalculator
 import io.github.ddastoor.eventtracker.stats.DueStatus
+import io.github.ddastoor.eventtracker.stats.EventDelta
+import io.github.ddastoor.eventtracker.stats.ExpiryCalculator
+import io.github.ddastoor.eventtracker.stats.ExpiryStatus
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
@@ -32,6 +37,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val status = repo.status
     val pendingOps = repo.pendingOps
     val remindersEnabled: StateFlow<Boolean> = container.remindersEnabled
+    val compressPhotos: StateFlow<Boolean> = container.compressPhotos
+    val workspaces: StateFlow<List<Workspace>> = container.workspaces
+    val activeWorkspace: StateFlow<Workspace> = container.activeWorkspace
 
     /** Ids of events/types with changes still waiting to reach Google. */
     val pendingIds: StateFlow<Set<String>> = repo.pendingOps.map { ops ->
@@ -53,9 +61,42 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             DueCalculator.computeAll(repo.snapshot.value, nowEpochSeconds()),
         )
 
+    val deltasByEventId: StateFlow<Map<String, EventDelta>> = repo.snapshot
+        .map { snap -> DeltaCalculator.computeAll(snap.events) }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.Eagerly,
+            DeltaCalculator.computeAll(repo.snapshot.value.events),
+        )
+
+    val expiryByEventId: StateFlow<Map<String, ExpiryStatus>> = repo.snapshot
+        .map { snap -> ExpiryCalculator.computeAll(snap.events, nowEpochSeconds()) }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.Eagerly,
+            ExpiryCalculator.computeAll(repo.snapshot.value.events, nowEpochSeconds()),
+        )
+
     val spreadsheetUrl: String? get() = container.spreadsheetUrl
 
     fun setRemindersEnabled(enabled: Boolean) = container.setRemindersEnabled(enabled)
+
+    fun setCompressPhotos(enabled: Boolean) = container.setCompressPhotos(enabled)
+
+    fun switchWorkspace(workspaceId: String) = container.switchWorkspace(workspaceId)
+
+    suspend fun createSharedWorkspace(name: String): Pair<Workspace, String> =
+        container.createSharedWorkspace(name)
+
+    fun joinSharedWorkspace(name: String, sheetInput: String): Workspace? =
+        container.joinSharedWorkspace(name, sheetInput)
+
+    fun removeWorkspace(workspaceId: String) = container.removeWorkspace(workspaceId)
+
+    fun syncStarredVault() = container.syncStarredVault()
+
+    fun checkDuplicateCooldownSeconds(typeId: String): Long? =
+        container.checkDuplicateCooldownSeconds(typeId)
 
     /** Logs an event of [type] right now. Returns it so the UI can offer "Undo". */
     fun quickAdd(type: EventType, note: String = ""): Event {
@@ -65,6 +106,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun saveEvent(event: Event) = repo.submit(Op.UpsertEvent(event))
+
+    fun toggleStar(event: Event) {
+        val updated = event.copy(isStarred = !event.isStarred)
+        repo.submit(Op.UpsertEvent(updated))
+        val att = updated.attachment
+        if (att != null && !att.isLocal) {
+            if (updated.isStarred) {
+                viewModelScope.launch { runCatching { attachments.ensureInVault(att) } }
+            } else {
+                val stillReferenced = snapshot.value.events.any {
+                    it.id != updated.id && it.isStarred && it.attachment?.fileId == att.fileId
+                }
+                if (!stillReferenced) attachments.removeFromVault(att.fileId)
+            }
+        }
+    }
 
     fun deleteEvent(id: String) {
         val shard = snapshot.value.events.firstOrNull { it.id == id }?.shard.orEmpty()
@@ -80,9 +137,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun discardPending() = repo.discardPending()
 
     suspend fun importAttachment(uri: Uri): Attachment =
-        attachments.import(getApplication<Application>().contentResolver, uri)
+        attachments.import(
+            resolver = getApplication<Application>().contentResolver,
+            uri = uri,
+            compressPhotos = compressPhotos.value,
+        )
 
     fun newPhotoTarget(): Pair<Attachment, File> = attachments.newPhotoTarget()
+
+    fun optimizePhotoIfEnabled(attachment: Attachment): Boolean =
+        if (compressPhotos.value) attachments.optimizeLocalPhoto(attachment) else false
+
+    fun readAttachmentExifTimestamp(attachment: Attachment): Long? =
+        attachments.readExifTimestamp(attachment)
 
     fun discardLocalAttachment(a: Attachment?) {
         if (a != null && a.isLocal) attachments.discard(a.localKey)

@@ -43,6 +43,7 @@ class SheetsBackend(
     private val api: GoogleService,
     private val maxRowsPerShard: Int = MAX_ROWS_PER_SHARD,
     private val clock: () -> Long = ::nowEpochSeconds,
+    private val fixedSpreadsheetId: String? = null,
 ) : RemoteBackend {
 
     data class Shard(val seq: Int, val spreadsheetId: String)
@@ -64,16 +65,37 @@ class SheetsBackend(
     /** Shards written since the last fetch; always re-read even if Drive reports no change yet. */
     private val dirty: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
 
-    val spreadsheetUrl: String? get() = layout?.let { sheetUrl(it.mainId) }
+    val spreadsheetUrl: String? get() = (layout?.mainId ?: fixedSpreadsheetId)?.let(::sheetUrl)
 
     /** The current shard chain, oldest first (empty until the first sync). */
     val shards: List<Shard> get() = layout?.shards.orEmpty()
+
+    /**
+     * Creates a new Google Sheet in the `Event Tracker` Drive folder with `EventTypes`, `Events`,
+     * and `Shards` tabs initialized so it can be shared with family members.
+     * Returns `(spreadsheetId, webViewLink)`.
+     */
+    suspend fun createSharedSpreadsheet(title: String): Pair<String, String> {
+        val rootId = findOrCreate(ROOT) { api.createFile("Event Tracker", FOLDER_MIME, null, tag(ROOT)).id }
+        val file = api.createFile(title.ifBlank { "Event Tracker Shared" }, SHEET_MIME, rootId, tag(SHARED))
+        ensureTabs(
+            file.id,
+            listOf(TYPES_SHEET to TYPE_HEADERS, EVENTS_SHEET to EVENT_HEADERS, SHARDS_SHEET to SHARD_HEADERS),
+        )
+        api.appendValues(
+            file.id,
+            "$SHARDS_SHEET!A1:${SHARDS_LAST_COL}1",
+            listOf(SheetSchema.shardToRow(1, file.id, clock())),
+        )
+        return file.id to sheetUrl(file.id)
+    }
 
     private suspend fun ensureReady(): Layout = lock.withLock {
         layout?.let { return it }
         val rootId = findOrCreate(ROOT) { api.createFile("Event Tracker", FOLDER_MIME, null, tag(ROOT)).id }
         val filesId = findOrCreate(FILES) { api.createFile("Attachments", FOLDER_MIME, rootId, tag(FILES)).id }
-        val mainId = findOrCreate(DATA) { api.createFile("Event Tracker Data", SHEET_MIME, rootId, tag(DATA)).id }
+        val mainId = fixedSpreadsheetId
+            ?: findOrCreate(DATA) { api.createFile("Event Tracker Data", SHEET_MIME, rootId, tag(DATA)).id }
         val tabs = ensureTabs(
             mainId,
             listOf(TYPES_SHEET to TYPE_HEADERS, EVENTS_SHEET to EVENT_HEADERS, SHARDS_SHEET to SHARD_HEADERS),
@@ -99,9 +121,11 @@ class SheetsBackend(
         if (index.isEmpty()) added += Shard(1, l.mainId)
         val known = (index + added).map { it.spreadsheetId }.toMutableSet()
         var next = (index + added).maxOf { it.seq }
-        api.findByAppProperty(APP_KEY, SHARD).filter { it.id !in known }.forEach {
-            added += Shard(++next, it.id)
-            known += it.id
+        if (fixedSpreadsheetId == null) {
+            api.findByAppProperty(APP_KEY, SHARD).filter { it.id !in known }.forEach {
+                added += Shard(++next, it.id)
+                known += it.id
+            }
         }
         if (added.isNotEmpty()) {
             api.appendValues(l.mainId, "$SHARDS_SHEET!A1:${SHARDS_LAST_COL}1", added.map { SheetSchema.shardToRow(it.seq, it.spreadsheetId, clock()) })
@@ -140,7 +164,8 @@ class SheetsBackend(
 
     private suspend fun createShard(l: Layout): Shard {
         val seq = l.active.seq + 1
-        val file = api.createFile("Event Tracker Events $seq", SHEET_MIME, l.rootId, tag(SHARD))
+        val shardTag = if (fixedSpreadsheetId == null) tag(SHARD) else tag(SHARED_SHARD)
+        val file = api.createFile("Event Tracker Events $seq", SHEET_MIME, l.rootId, shardTag)
         val shard = Shard(seq, file.id)
         eventsSheetId(shard)
         api.appendValues(l.mainId, "$SHARDS_SHEET!A1:${SHARDS_LAST_COL}1", listOf(SheetSchema.shardToRow(seq, file.id, clock())))
@@ -319,6 +344,8 @@ class SheetsBackend(
         private const val FILES = "files"
         private const val DATA = "data"
         private const val SHARD = "shard"
+        private const val SHARED = "shared"
+        private const val SHARED_SHARD = "shared_shard"
 
         private fun tag(value: String) = mapOf(APP_KEY to value)
         private fun shardsRange() = "$SHARDS_SHEET!A2:$SHARDS_LAST_COL"
