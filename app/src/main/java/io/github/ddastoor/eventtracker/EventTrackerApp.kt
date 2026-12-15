@@ -19,6 +19,7 @@ import io.github.ddastoor.eventtracker.data.GoogleApi
 import io.github.ddastoor.eventtracker.data.GoogleTasksApi
 import io.github.ddastoor.eventtracker.data.LocalStore
 import io.github.ddastoor.eventtracker.data.Op
+import io.github.ddastoor.eventtracker.data.RemoteTask
 import io.github.ddastoor.eventtracker.data.Repository
 import io.github.ddastoor.eventtracker.data.SheetsBackend
 import io.github.ddastoor.eventtracker.data.Snapshot
@@ -318,13 +319,13 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
         prefs.edit { putStringSet(KEY_PENDING_CALENDAR_LINKS, serialized) }
     }
 
-    /** Records an unlinked event id so [pullExternalScheduleChanges] auto-links it once saved in Google Calendar. */
+    /** Records an unlinked event id so [pullExternalScheduleChanges] auto-links it once saved in Google Calendar (Event or Task). */
     fun recordPendingCalendarLink(
         eventId: String,
         nowSec: Long = nowEpochSeconds(),
         minCalId: Long? = null,
     ) {
-        if (!_calendarSyncEnabled.value) return
+        if (!_calendarSyncEnabled.value && !_tasksSyncEnabled.value) return
         val resolvedMinCalId = (minCalId ?: CalendarSyncManager.maxExistingCalendarEventId(app)).coerceAtLeast(0L)
         synchronized(pendingLinksLock) {
             val map = loadPendingCalendarLinksLocked(nowSec)
@@ -359,7 +360,7 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
      *   `CalendarContract.Events`; they always set [ExternalSyncOutcome.fallbackCalendarIntent]
      *   so Google Calendar opens pre-filled (letting the user pick Event or Task and tap Save),
      *   and record the event id (plus baseline max Calendar event ID) for automatic 2-way linking
-     *   when 2-way Calendar sync is enabled.
+     *   whenever 2-way Calendar or Tasks sync is enabled.
      * - Already-linked events update `CalendarContract.Events` in-place when [syncCalendar] is
      *   true, 2-way Calendar sync is enabled, and permissions are granted; if the linked Calendar
      *   row was deleted/canceled, the stale link is cleared and the composer fallback is offered.
@@ -368,7 +369,7 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
         event: Event,
         type: EventType?,
         syncCalendar: Boolean,
-        syncTasks: Boolean,
+        syncTasks: Boolean = false,
     ): ExternalSyncOutcome = externalPullMutex.withLock {
         val latestStored = repository.snapshot.value
             .applyAll(repository.pendingOps.value)
@@ -398,9 +399,13 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
             // Case A — New / Unlinked Event: always pop up Google Calendar composer, never silently insert.
             if (syncCalendar) {
                 fallbackCalendarIntent = true
-                if (_calendarSyncEnabled.value) {
-                    val minCalId = withContext(Dispatchers.IO) {
-                        CalendarSyncManager.maxExistingCalendarEventId(app)
+                if (_calendarSyncEnabled.value || _tasksSyncEnabled.value) {
+                    val minCalId = if (_calendarSyncEnabled.value) {
+                        withContext(Dispatchers.IO) {
+                            CalendarSyncManager.maxExistingCalendarEventId(app)
+                        }
+                    } else {
+                        0L
                     }
                     recordPendingCalendarLink(updated.id, minCalId = minCalId)
                 }
@@ -487,10 +492,10 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
     }
 
     /**
-     * Auto-links recently created Google Calendar events and pulls rescheduled/postponed timestamps
-     * (plus deleted Calendar links) from Android Calendar Provider and Google Tasks, updating local
-     * events (which sync right back to Google Sheets) and cross-propagating when an event is linked
-     * to both providers.
+     * Auto-links recently created Google Calendar events and Tasks (created via Google Calendar's
+     * Task tab) and pulls rescheduled/postponed timestamps (plus deleted Calendar links) from
+     * Android Calendar Provider and Google Tasks, updating local events (which sync right back to
+     * Google Sheets) and cross-propagating when an event is linked to both providers.
      * Returns the number of rescheduled events whose timestamp changed.
      */
     suspend fun pullExternalScheduleChanges(
@@ -504,15 +509,21 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
             val updatedEvents = linkedMapOf<String, Event>()
             val movedByCalendar = mutableSetOf<String>()
             val movedByTasks = mutableSetOf<String>()
+            val justAutoLinkedTaskEventIds = mutableSetOf<String>()
             var autoLinkedRescheduledCount = 0
 
-            if (_calendarSyncEnabled.value && CalendarSyncManager.hasPermissions(app)) {
-                // First: Auto-link any pending events saved via the Google Calendar composer.
+            val canSyncCalendar = _calendarSyncEnabled.value && CalendarSyncManager.hasPermissions(app)
+            val canSyncTasks = _tasksSyncEnabled.value
+
+            if (canSyncCalendar || canSyncTasks) {
+                // First: Auto-link any pending events saved via the Google Calendar composer (Event or Task).
                 val pendingLinks = pendingCalendarLinks()
+                var remoteTasksFetched = false
+                var cachedRemoteTasks: List<RemoteTask> = emptyList()
                 for (pending in pendingLinks) {
                     val eventId = pending.eventId
                     val event = snap.events.firstOrNull { it.id == eventId }
-                    if (event == null || event.calendarEventId != null) {
+                    if (event == null || event.calendarEventId != null || event.googleTaskId != null) {
                         removePendingCalendarLink(eventId)
                         continue
                     }
@@ -521,43 +532,81 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
                         removePendingCalendarLink(eventId)
                         continue
                     }
-                    val existingLinkedIds = snap.events.mapNotNull { it.calendarEventId }.toSet()
-                    val match = CalendarSyncManager.findMatchingCalendarEvent(
-                        context = app,
-                        typeName = type.name,
-                        expectedTimestampSeconds = event.timestamp,
-                        excludedIds = existingLinkedIds,
-                        accountEmail = _account.value,
-                        minEventId = pending.minCalId,
-                    )
-                    if (match != null) {
-                        val reconciledTs = ExternalScheduleReconciler.reconcileCalendarStart(
-                            event = event,
-                            calendarStartMillis = match.startMillis,
-                            isDeleted = false,
-                        ) ?: event.timestamp
-                        val linkedEvent = event.copy(
-                            calendarEventId = match.calendarEventId,
-                            timestamp = reconciledTs,
+
+                    var linked = false
+                    if (canSyncCalendar) {
+                        val existingLinkedIds = snap.events.mapNotNull { it.calendarEventId }.toSet()
+                        val match = CalendarSyncManager.findMatchingCalendarEvent(
+                            context = app,
+                            typeName = type.name,
+                            expectedTimestampSeconds = event.timestamp,
+                            excludedIds = existingLinkedIds,
+                            accountEmail = _account.value,
+                            minEventId = pending.minCalId,
                         )
-                        val linkOp = Op.UpsertEvent(linkedEvent)
-                        repository.submit(linkOp)
-                        snap = snap.apply(linkOp)
-                        removePendingCalendarLink(eventId)
-                        if (reconciledTs != event.timestamp) {
-                            autoLinkedRescheduledCount++
-                            movedByCalendar += linkedEvent.id
-                            if (linkedEvent.googleTaskId != null && _tasksSyncEnabled.value) {
-                                val dueIso = ExternalScheduleReconciler.formatTaskDueIso(linkedEvent.timestamp)
-                                val taskTitle = ExternalScheduleReconciler.formatTaskTitleWithTime(type.name, linkedEvent.timestamp)
-                                val taskNotes = ExternalScheduleReconciler.formatTaskNotesWithSchedule(linkedEvent.note, linkedEvent.timestamp)
-                                runCatching { tasksApi.updateTask(linkedEvent.googleTaskId, taskTitle, taskNotes, dueIso) }
+                        if (match != null) {
+                            val reconciledTs = ExternalScheduleReconciler.reconcileCalendarStart(
+                                event = event,
+                                calendarStartMillis = match.startMillis,
+                                isDeleted = false,
+                            ) ?: event.timestamp
+                            val linkedEvent = event.copy(
+                                calendarEventId = match.calendarEventId,
+                                timestamp = reconciledTs,
+                            )
+                            val linkOp = Op.UpsertEvent(linkedEvent)
+                            repository.submit(linkOp)
+                            snap = snap.apply(linkOp)
+                            removePendingCalendarLink(eventId)
+                            linked = true
+                            if (reconciledTs != event.timestamp) {
+                                autoLinkedRescheduledCount++
+                                movedByCalendar += linkedEvent.id
+                            }
+                        }
+                    }
+
+                    if (!linked && canSyncTasks) {
+                        if (!remoteTasksFetched) {
+                            remoteTasksFetched = true
+                            cachedRemoteTasks = runCatching { tasksApi.listTasks(showCompleted = false) }
+                                .getOrDefault(emptyList())
+                        }
+                        if (cachedRemoteTasks.isNotEmpty()) {
+                            val existingTaskIds = snap.events.mapNotNull { it.googleTaskId }.toSet()
+                            val matchedTask = ExternalScheduleReconciler.selectBestMatchingTask(
+                                typeName = type.name,
+                                expectedTimestampSeconds = event.timestamp,
+                                candidates = cachedRemoteTasks,
+                                excludedIds = existingTaskIds,
+                            )
+                            if (matchedTask != null) {
+                                val reconciledTs = ExternalScheduleReconciler.reconcileTaskDue(
+                                    event = event,
+                                    dueIso = matchedTask.due,
+                                    status = matchedTask.status,
+                                ) ?: event.timestamp
+                                val linkedEvent = event.copy(
+                                    googleTaskId = matchedTask.id,
+                                    timestamp = reconciledTs,
+                                )
+                                val linkOp = Op.UpsertEvent(linkedEvent)
+                                repository.submit(linkOp)
+                                snap = snap.apply(linkOp)
+                                removePendingCalendarLink(eventId)
+                                justAutoLinkedTaskEventIds += linkedEvent.id
+                                if (reconciledTs != event.timestamp) {
+                                    autoLinkedRescheduledCount++
+                                    movedByTasks += linkedEvent.id
+                                }
                             }
                         }
                     }
                 }
+            }
 
-                // Second: Pull reschedules and deleted links for all linked events on the updated snapshot.
+            if (canSyncCalendar) {
+                // Second: Pull reschedules and deleted links for all linked Calendar events on the updated snapshot.
                 val calPull = CalendarSyncManager.pullCalendarChanges(app, snap.events)
                 for (deletedEventId in calPull.deletedLinkEventIds) {
                     val existing = snap.events.firstOrNull { it.id == deletedEventId } ?: continue
@@ -574,10 +623,10 @@ class AppContainer(private val app: Application, private val connectToGoogle: Bo
                 }
             }
 
-            if (_tasksSyncEnabled.value) {
+            if (canSyncTasks) {
                 for (event in snap.events) {
                     val taskId = event.googleTaskId ?: continue
-                    if (event.id in movedByCalendar) continue
+                    if (event.id in movedByCalendar || event.id in justAutoLinkedTaskEventIds) continue
                     val remote = runCatching { tasksApi.getTask(taskId) }.getOrNull() ?: continue
                     if (remote.deleted) continue
                     val newTs = ExternalScheduleReconciler.reconcileTaskDue(event, remote.due, remote.status)

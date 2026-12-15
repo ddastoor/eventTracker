@@ -4,6 +4,7 @@ import io.github.ddastoor.eventtracker.data.ApiException
 import io.github.ddastoor.eventtracker.data.AuthRequiredException
 import io.github.ddastoor.eventtracker.data.Event
 import io.github.ddastoor.eventtracker.data.GoogleTasksApi
+import io.github.ddastoor.eventtracker.data.RemoteTask
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -269,7 +270,134 @@ class ExternalScheduleSyncTest {
         assertEquals(599L, googleOverLocal?.calendarEventId)
     }
 
+    @Test
+    fun `selectBestMatchingTask matches exact and timed-prefix titles, skips invalid candidates, prefers exact date over +-1d, and tie-breaks exact title over prefix`() {
+        val expected = LocalDateTime.of(2026, 12, 18, 16, 30, 0).atZone(ist).toEpochSecond()
+
+        val candidates = listOf(
+            // Deleted task on exact date -> skip
+            RemoteTask(id = "t_del", title = "Dentist", due = "2026-12-18T00:00:00.000Z", status = "needsAction", deleted = true),
+            // Completed task on exact date -> skip
+            RemoteTask(id = "t_done", title = "Dentist", due = "2026-12-18T00:00:00.000Z", status = "completed"),
+            // Blank id -> skip
+            RemoteTask(id = "   ", title = "Dentist", due = "2026-12-18T00:00:00.000Z", status = "needsAction"),
+            // Already-linked excluded id -> skip
+            RemoteTask(id = "t_excluded", title = "Dentist", due = "2026-12-18T00:00:00.000Z", status = "needsAction"),
+            // Unrelated title or non-paren suffix -> skip
+            RemoteTask(id = "t_other", title = "Dentist checkup", due = "2026-12-18T00:00:00.000Z", status = "needsAction"),
+            // Missing or unparseable due date -> skip
+            RemoteTask(id = "t_nodue", title = "Dentist", due = null, status = "needsAction"),
+            RemoteTask(id = "t_baddue", title = "Dentist", due = "not-a-date", status = "needsAction"),
+            // Too far (+2 days) -> skip
+            RemoteTask(id = "t_far", title = "Dentist", due = "2026-12-20T00:00:00.000Z", status = "needsAction"),
+            // Exact title but +1 day away
+            RemoteTask(id = "t_plus1_exact", title = "Dentist", due = "2026-12-19T00:00:00.000Z", status = "needsAction"),
+            // Timed prefix title on exact date -> beats +1d exact title!
+            RemoteTask(id = "t_day0_prefix", title = "  dentist (4:30 PM)  ", due = "2026-12-18T00:00:00.000Z", status = "needsAction"),
+        )
+
+        val exactDatePrefixWinner = ExternalScheduleReconciler.selectBestMatchingTask(
+            typeName = "Dentist",
+            expectedTimestampSeconds = expected,
+            candidates = candidates,
+            excludedIds = setOf("t_excluded"),
+            zone = ist,
+        )
+        assertEquals("t_day0_prefix", exactDatePrefixWinner?.id)
+
+        // When exact date has both exact title and prefix title, exact title wins tie-break
+        val withExactTitleDay0 = candidates + RemoteTask(
+            id = "t_day0_exact",
+            title = "  DENTIST  ",
+            due = "2026-12-18T00:00:00.000Z",
+            status = "needsAction",
+        )
+        assertEquals(
+            "t_day0_exact",
+            ExternalScheduleReconciler.selectBestMatchingTask(
+                typeName = "Dentist",
+                expectedTimestampSeconds = expected,
+                candidates = withExactTitleDay0,
+                excludedIds = setOf("t_excluded"),
+                zone = ist,
+            )?.id,
+        )
+
+        // ±1 day match works when exact date is absent
+        val minusOneDay = RemoteTask(
+            id = "t_minus1",
+            title = "Dentist (4:30 PM)",
+            due = "2026-12-17T00:00:00.000Z",
+            status = "needsAction",
+        )
+        assertEquals(
+            "t_minus1",
+            ExternalScheduleReconciler.selectBestMatchingTask(
+                typeName = "Dentist",
+                expectedTimestampSeconds = expected,
+                candidates = listOf(minusOneDay),
+                zone = ist,
+            )?.id,
+        )
+
+        // Dates > 1 day away or blank typeName return null
+        assertNull(
+            ExternalScheduleReconciler.selectBestMatchingTask(
+                typeName = "Dentist",
+                expectedTimestampSeconds = expected,
+                candidates = listOf(
+                    RemoteTask(id = "t_minus2", title = "Dentist", due = "2026-12-16T00:00:00.000Z", status = "needsAction"),
+                ),
+                zone = ist,
+            ),
+        )
+        assertNull(
+            ExternalScheduleReconciler.selectBestMatchingTask(
+                typeName = "   ",
+                expectedTimestampSeconds = expected,
+                candidates = withExactTitleDay0,
+                zone = ist,
+            ),
+        )
+    }
+
     // ---------------------------------------------------------------- GoogleTasksApi
+
+    @Test
+    fun `GoogleTasksApi listTasks parses items, sends expected query parameters, and handles empty response`(): Unit = runBlocking {
+        val api = GoogleTasksApi(tokenProvider = { "tasks-token" }, baseUrl = baseUrl)
+
+        server.enqueue(
+            MockResponse().setBody(
+                """{"kind":"tasks#tasks","items":[{"id":"t1","title":"Dentist","due":"2026-12-18T00:00:00.000Z","status":"needsAction","webViewLink":"https://tasks.google.com/task/t1"},{"id":"t2","title":"Dentist (4:30 PM)","notes":"Dr. Patel","due":"2026-12-19T00:00:00.000Z","status":"needsAction"}]}""",
+            ),
+        )
+        val tasks = api.listTasks()
+        assertEquals(2, tasks.size)
+        assertEquals("t1", tasks[0].id)
+        assertEquals("Dentist", tasks[0].title)
+        assertEquals("2026-12-18T00:00:00.000Z", tasks[0].due)
+        assertEquals("t2", tasks[1].id)
+        assertEquals("Dentist (4:30 PM)", tasks[1].title)
+        assertEquals("Dr. Patel", tasks[1].notes)
+
+        val listReq = server.takeRequest()
+        assertEquals("GET", listReq.method)
+        assertEquals("/tasks/v1/lists/@default/tasks", listReq.requestUrl!!.encodedPath)
+        assertEquals("false", listReq.requestUrl!!.queryParameter("showCompleted"))
+        assertEquals("false", listReq.requestUrl!!.queryParameter("showDeleted"))
+        assertEquals("100", listReq.requestUrl!!.queryParameter("maxResults"))
+        assertEquals("Bearer tasks-token", listReq.getHeader("Authorization"))
+
+        // Empty list payload (Google omits `items` when list is empty) and custom query parameters
+        server.enqueue(MockResponse().setBody("""{"kind":"tasks#tasks"}"""))
+        val empty = api.listTasks(showCompleted = true, maxResults = 25)
+        assertTrue(empty.isEmpty())
+        val customReq = server.takeRequest()
+        assertEquals("true", customReq.requestUrl!!.queryParameter("showCompleted"))
+        assertEquals("false", customReq.requestUrl!!.queryParameter("showDeleted"))
+        assertEquals("25", customReq.requestUrl!!.queryParameter("maxResults"))
+    }
 
     @Test
     fun `GoogleTasksApi createTask, updateTask, getTask, and deleteTask`(): Unit = runBlocking {
@@ -1518,5 +1646,149 @@ class FutureEventAlertReceiverTest {
             "Updated future alarm must remain scheduled at the postponed timestamp",
             scheduled.any { it.triggerAtMs == postponed.timestamp * 1000L },
         )
+    }
+
+    @Test
+    fun `pending Calendar save auto-links Google Task created in Calendar Task tab with single lazy listTasks call and preserves googleTaskId on edit`() = runBlocking {
+        val app = org.robolectric.RuntimeEnvironment.getApplication() as FutureAlertTestApp
+        org.robolectric.Shadows.shadowOf(app).grantPermissions(
+            android.Manifest.permission.READ_CALENDAR,
+            android.Manifest.permission.WRITE_CALENDAR,
+        )
+        // Empty Calendar provider: user chose the Task tab in Google Calendar, so no Calendar event row exists.
+        val calendars = mutableListOf(
+            StrictCalEntry(
+                id = 20L,
+                accountName = "me@gmail.com",
+                accountType = CalendarSyncManager.GOOGLE_ACCOUNT_TYPE,
+                isPrimary = 1,
+            ),
+        )
+        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal(
+            android.provider.CalendarContract.AUTHORITY,
+            createStrictFakeCalendarProvider(calendars, mutableMapOf(), mutableListOf(), mutableListOf()),
+        )
+
+        val zone = ZoneId.systemDefault()
+        val baseDate = java.time.LocalDate.now(zone).plusDays(3)
+        val tsA = baseDate.atTime(10, 15, 0).atZone(zone).toEpochSecond()
+        val tsB = baseDate.atTime(15, 45, 0).atZone(zone).toEpochSecond()
+        val nextDayB = baseDate.plusDays(1)
+        val expectedShiftedTsB = nextDayB.atTime(15, 45, 0).atZone(zone).toEpochSecond()
+        val postponedDateA = baseDate.plusDays(3)
+        val expectedPostponedTsA = postponedDateA.atTime(10, 15, 0).atZone(zone).toEpochSecond()
+
+        var listTasksCalls = 0
+        var getTaskCalls = 0
+        var patchTaskCalls = 0
+        var taskADueIso = "${baseDate}T00:00:00.000Z"
+        val taskBDueIso = "${nextDayB}T00:00:00.000Z"
+
+        val mockServer = MockWebServer().apply {
+            dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    val path = request.requestUrl?.encodedPath.orEmpty()
+                    return when {
+                        request.method == "GET" && path == "/tasks/v1/lists/@default/tasks" -> {
+                            listTasksCalls++
+                            MockResponse().setBody(
+                                """{"items":[{"id":"gtask_a","title":"Dentist","due":"$taskADueIso","status":"needsAction"},{"id":"gtask_b","title":"Haircut (3:45 PM)","due":"$taskBDueIso","status":"needsAction"}]}""",
+                            )
+                        }
+                        request.method == "GET" && path == "/tasks/v1/lists/@default/tasks/gtask_a" -> {
+                            getTaskCalls++
+                            MockResponse().setBody(
+                                """{"id":"gtask_a","title":"Dentist","due":"$taskADueIso","status":"needsAction"}""",
+                            )
+                        }
+                        request.method == "GET" && path == "/tasks/v1/lists/@default/tasks/gtask_b" -> {
+                            getTaskCalls++
+                            MockResponse().setBody(
+                                """{"id":"gtask_b","title":"Haircut (3:45 PM)","due":"$taskBDueIso","status":"needsAction"}""",
+                            )
+                        }
+                        request.method == "PATCH" && path == "/tasks/v1/lists/@default/tasks/gtask_a" -> {
+                            patchTaskCalls++
+                            MockResponse().setBody(
+                                """{"id":"gtask_a","title":"Dentist (10:15 AM)","notes":"Updated note","due":"$taskADueIso","status":"needsAction"}""",
+                            )
+                        }
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+            }
+            start()
+        }
+
+        try {
+            val container = app.container
+            val repo = container.repository
+            container.tasksApi = GoogleTasksApi(
+                tokenProvider = { "mock-token" },
+                baseUrl = mockServer.url("/tasks/v1").toString().trimEnd('/'),
+            )
+            container.setCalendarSyncEnabled(true)
+            container.setTasksSyncEnabled(true)
+
+            val dentist = io.github.ddastoor.eventtracker.data.EventType("dentist", "Dentist", 0xFF7B4FC9, "🦷", true, 100)
+            val haircut = io.github.ddastoor.eventtracker.data.EventType("haircut", "Haircut", 0xFF1E5AA8, "✂️", true, 101)
+            repo.submit(io.github.ddastoor.eventtracker.data.Op.UpsertType(dentist))
+            repo.submit(io.github.ddastoor.eventtracker.data.Op.UpsertType(haircut))
+            awaitCondition { repo.snapshot.value.type("dentist") != null && repo.snapshot.value.type("haircut") != null }
+
+            val outA = container.saveEventWithExternalSync(
+                event = Event("e_task_a", tsA, "dentist", note = "Checkup"),
+                type = dentist,
+                syncCalendar = true,
+            )
+            val outB = container.saveEventWithExternalSync(
+                event = Event("e_task_b", tsB, "haircut", note = "Trim"),
+                type = haircut,
+                syncCalendar = true,
+            )
+            assertTrue(outA.fallbackCalendarIntent)
+            assertTrue(outB.fallbackCalendarIntent)
+            assertTrue("e_task_a" in container.pendingCalendarLinkIds())
+            assertTrue("e_task_b" in container.pendingCalendarLinkIds())
+
+            // Pull #1: falls back from Calendar (no match) to lazy single listTasks call -> auto-links both!
+            val pull1Updated = container.pullExternalScheduleChanges()
+            assertEquals("Only e_task_b shifted by +1d during auto-link", 1, pull1Updated)
+            assertEquals("listTasks must be called lazily ONCE per pull", 1, listTasksCalls)
+            assertEquals("Just-linked tasks must not trigger redundant getTask on the same pull", 0, getTaskCalls)
+
+            awaitCondition {
+                val snap = repo.snapshot.value
+                snap.events.firstOrNull { it.id == "e_task_a" }?.googleTaskId == "gtask_a" &&
+                    snap.events.firstOrNull { it.id == "e_task_b" }?.googleTaskId == "gtask_b"
+            }
+            assertEquals(tsA, repo.snapshot.value.events.single { it.id == "e_task_a" }.timestamp)
+            assertEquals(expectedShiftedTsB, repo.snapshot.value.events.single { it.id == "e_task_b" }.timestamp)
+            assertTrue("Pending links must be cleared after auto-linking", container.pendingCalendarLinkIds().isEmpty())
+
+            // Pull #2: Subsequent pull polls getTask on both linked tasks and reconciles +3d postponement on gtask_a
+            taskADueIso = "${postponedDateA}T00:00:00.000Z"
+            val pull2Updated = container.pullExternalScheduleChanges()
+            assertEquals(1, pull2Updated)
+            assertEquals("No pending links left -> listTasks must NOT be called again", 1, listTasksCalls)
+            assertEquals(2, getTaskCalls)
+
+            awaitCondition {
+                repo.snapshot.value.events.firstOrNull { it.id == "e_task_a" }?.timestamp == expectedPostponedTsA
+            }
+
+            // Editing the already-linked task event pushes PATCH to Google Tasks and preserves googleTaskId
+            val linkedA = repo.snapshot.value.events.single { it.id == "e_task_a" }
+            val editOutcome = container.saveEventWithExternalSync(
+                event = linkedA.copy(note = "Updated note"),
+                type = dentist,
+                syncCalendar = false,
+            )
+            assertTrue(editOutcome.tasksSynced)
+            assertEquals("gtask_a", editOutcome.event.googleTaskId)
+            assertEquals(1, patchTaskCalls)
+        } finally {
+            mockServer.shutdown()
+        }
     }
 }

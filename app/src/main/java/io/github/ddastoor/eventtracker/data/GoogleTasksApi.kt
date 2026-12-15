@@ -34,6 +34,11 @@ data class RemoteTask(
     val webViewLink: String? = null,
 )
 
+@Serializable
+private data class TaskListResponse(
+    val items: List<RemoteTask> = emptyList(),
+)
+
 /**
  * Thin OkHttp REST client for the opt-in Google Tasks API (`https://tasks.googleapis.com/tasks/v1`).
  */
@@ -43,6 +48,22 @@ class GoogleTasksApi(
     private val http: OkHttpClient = GoogleApi.defaultClient(),
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+
+    suspend fun listTasks(showCompleted: Boolean = false, maxResults: Int = 100): List<RemoteTask> {
+        val url = "${baseUrl.trimEnd('/')}/lists/@default/tasks".toHttpUrl().newBuilder()
+            .addQueryParameter("showCompleted", showCompleted.toString())
+            .addQueryParameter("showDeleted", "false")
+            .addQueryParameter("maxResults", maxResults.toString())
+            .build()
+        return execute { it.url(url).get() }.use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (body.isBlank()) {
+                emptyList()
+            } else {
+                json.decodeFromString(TaskListResponse.serializer(), body).items
+            }
+        }
+    }
 
     suspend fun createTask(title: String, notes: String, dueIso: String): RemoteTask {
         val url = "${baseUrl.trimEnd('/')}/lists/@default/tasks".toHttpUrl()

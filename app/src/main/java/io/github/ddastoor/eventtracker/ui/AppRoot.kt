@@ -83,7 +83,6 @@ import io.github.ddastoor.eventtracker.BuildConfig
 import io.github.ddastoor.eventtracker.auth.GoogleAuth
 import io.github.ddastoor.eventtracker.data.Event
 import io.github.ddastoor.eventtracker.data.EventType
-import io.github.ddastoor.eventtracker.data.GoogleTasksApi
 import io.github.ddastoor.eventtracker.data.SyncStatus
 import io.github.ddastoor.eventtracker.data.Workspace
 import io.github.ddastoor.eventtracker.data.newId
@@ -396,7 +395,7 @@ fun MainScreen(
                         val opened = if (linkedCalId != null) {
                             CalendarHelper.openViewEvent(ctx, linkedCalId, event.timestamp)
                         } else {
-                            if (calendarSyncEnabled) {
+                            if (calendarSyncEnabled || tasksSyncEnabled) {
                                 vm.recordPendingCalendarLink(event.id)
                             }
                             CalendarHelper.openAddEvent(ctx, type, event)
@@ -463,7 +462,7 @@ fun MainScreen(
                 val opened = if (linkedCalId != null) {
                     CalendarHelper.openViewEvent(ctx, linkedCalId, event.timestamp)
                 } else {
-                    if (calendarSyncEnabled) {
+                    if (calendarSyncEnabled || tasksSyncEnabled) {
                         vm.recordPendingCalendarLink(event.id)
                     }
                     CalendarHelper.openAddEvent(ctx, type, event)
@@ -473,17 +472,21 @@ fun MainScreen(
                 }
             },
             calendarSyncEnabled = calendarSyncEnabled,
-            tasksSyncEnabled = tasksSyncEnabled,
-            onSaveWithExternalSync = { event, type, syncCalendar, syncTasks ->
+            onSaveWithExternalSync = { event, type, syncCalendar ->
                 selectedEventId = event.id
                 eventDraft = null
                 futureCalendarSnackbarJob?.cancel()
                 futureCalendarSnackbarJob = null
-                if (syncCalendar || syncTasks) {
+                if (syncCalendar) {
                     snackbar.currentSnackbarData?.dismiss()
                 }
                 scope.launch {
-                    val outcome = vm.saveEventWithExternalSync(event, type, syncCalendar, syncTasks)
+                    val outcome = vm.saveEventWithExternalSync(
+                        event = event,
+                        type = type,
+                        syncCalendar = syncCalendar,
+                        syncTasks = event.googleTaskId != null,
+                    )
                     if (outcome.fallbackCalendarIntent && type != null) {
                         if (!CalendarHelper.openAddEvent(ctx, type, outcome.event)) {
                             Toast.makeText(ctx, "No calendar app available", Toast.LENGTH_SHORT).show()
@@ -498,26 +501,6 @@ fun MainScreen(
                                 message = outcome.tasksError,
                                 duration = SnackbarDuration.Long,
                             )
-                        }
-                        syncTasks && !tasksSyncEnabled -> {
-                            snackbar.currentSnackbarData?.dismiss()
-                            snackbar.showSnackbar(
-                                message = "Enable 2-way Google Tasks sync in Settings to sync tasks",
-                                duration = SnackbarDuration.Long,
-                            )
-                        }
-                        outcome.syncedToGoogleTasks && CalendarHelper.isFutureEvent(outcome.event.timestamp) -> {
-                            futureCalendarSnackbarJob = scope.launch {
-                                snackbar.currentSnackbarData?.dismiss()
-                                val r = snackbar.showSnackbar(
-                                    message = "Saved to Tasks (date-only per Google API)",
-                                    actionLabel = "Open Tasks",
-                                    duration = SnackbarDuration.Long,
-                                )
-                                if (r == SnackbarResult.ActionPerformed) {
-                                    GoogleTasksApi.openGoogleTasksApp(ctx, outcome.syncedGoogleTaskLink)
-                                }
-                            }
                         }
                         outcome.calendarSynced && outcome.tasksSynced -> {
                             futureCalendarSnackbarJob = scope.launch {
@@ -558,7 +541,7 @@ fun MainScreen(
                                 duration = SnackbarDuration.Short,
                             )
                         }
-                        !syncCalendar && !syncTasks && CalendarHelper.isFutureEvent(event.timestamp) && type != null -> {
+                        !syncCalendar && CalendarHelper.isFutureEvent(event.timestamp) && type != null -> {
                             futureCalendarSnackbarJob = scope.launch {
                                 snackbar.currentSnackbarData?.dismiss()
                                 val linkedCalId = outcome.event.calendarEventId
@@ -571,7 +554,7 @@ fun MainScreen(
                                     val opened = if (linkedCalId != null) {
                                         CalendarHelper.openViewEvent(ctx, linkedCalId, outcome.event.timestamp)
                                     } else {
-                                        if (calendarSyncEnabled) {
+                                        if (calendarSyncEnabled || tasksSyncEnabled) {
                                             vm.recordPendingCalendarLink(outcome.event.id)
                                         }
                                         CalendarHelper.openAddEvent(ctx, type, outcome.event)
@@ -817,7 +800,7 @@ private fun SettingsDialog(
                     Column(Modifier.weight(1f)) {
                         Text("2-way Google Tasks sync", style = MaterialTheme.typography.bodyLarge)
                         Text(
-                            "Opt-in sync — due date postponements in Google Tasks update here",
+                            "Auto-links Tasks created via Calendar · syncs date changes (Google API hides times)",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

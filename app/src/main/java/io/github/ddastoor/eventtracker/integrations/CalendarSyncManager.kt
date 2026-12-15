@@ -13,10 +13,12 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import io.github.ddastoor.eventtracker.data.Event
 import io.github.ddastoor.eventtracker.data.EventType
+import io.github.ddastoor.eventtracker.data.RemoteTask
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.abs
@@ -97,6 +99,62 @@ object ExternalScheduleReconciler {
                     .thenByDescending { it.first.calendarEventId },
             )
             ?.first
+    }
+
+    private data class ScoredTaskCandidate(
+        val task: RemoteTask,
+        val dayDelta: Long,
+        val exactTitleMatch: Boolean,
+    )
+
+    /**
+     * Selects the best matching Google Task candidate for auto-linking an event created via
+     * Google Calendar's Task tab.
+     *
+     * Filters out deleted, completed, blank-id, and [excludedIds] tasks, matches trimmed
+     * [typeName] case-insensitively (either exact match or `"$typeName ("` prefix), requires the
+     * task's due date to be within ±1 calendar day of [expectedTimestampSeconds] in [zone], and
+     * ranks by smallest day delta (exact date `0` over `1` day) tie-breaking exact title match
+     * ahead of prefix match.
+     */
+    fun selectBestMatchingTask(
+        typeName: String,
+        expectedTimestampSeconds: Long,
+        candidates: List<RemoteTask>,
+        excludedIds: Set<String> = emptySet(),
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): RemoteTask? {
+        val normalizedType = typeName.trim()
+        if (normalizedType.isEmpty()) return null
+        val expectedDate = Instant.ofEpochSecond(expectedTimestampSeconds).atZone(zone).toLocalDate()
+        val prefix = "$normalizedType ("
+        return candidates
+            .asSequence()
+            .filter { !it.deleted }
+            .filter { !it.status.equals("completed", ignoreCase = true) }
+            .filter { it.id.isNotBlank() && it.id !in excludedIds }
+            .mapNotNull { task ->
+                val trimmedTitle = task.title.trim()
+                val exactTitleMatch = trimmedTitle.equals(normalizedType, ignoreCase = true)
+                val prefixTitleMatch = trimmedTitle.startsWith(prefix, ignoreCase = true)
+                if (!exactTitleMatch && !prefixTitleMatch) return@mapNotNull null
+
+                val dueText = task.due?.trim()?.take(10) ?: return@mapNotNull null
+                val taskDate = runCatching { LocalDate.parse(dueText) }.getOrNull() ?: return@mapNotNull null
+                val dayDelta = abs(ChronoUnit.DAYS.between(expectedDate, taskDate))
+                if (dayDelta > 1L) return@mapNotNull null
+
+                ScoredTaskCandidate(
+                    task = task,
+                    dayDelta = dayDelta,
+                    exactTitleMatch = exactTitleMatch,
+                )
+            }
+            .minWithOrNull(
+                compareBy<ScoredTaskCandidate> { it.dayDelta }
+                    .thenByDescending { it.exactTitleMatch },
+            )
+            ?.task
     }
 
     /**
