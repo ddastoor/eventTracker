@@ -609,20 +609,25 @@ private fun DetailPane(
                     )
                 }
                 val isFuture = event != null && CalendarHelper.isFutureEvent(event.timestamp)
+                val linkedCalendarId = event?.calendarEventId
                 IconButton(
                     onClick = {
                         if (event != null && type != null) {
-                            val opened = if (isFuture) {
-                                if (event.calendarEventId == null) {
-                                    vm.recordPendingCalendarLink(event.id)
-                                }
-                                CalendarHelper.openAddEvent(
+                            val opened = when {
+                                isFuture && linkedCalendarId != null -> CalendarHelper.openViewEvent(
                                     context = ctx,
-                                    type = type,
-                                    event = event,
+                                    calendarEventId = linkedCalendarId,
+                                    startEpochSeconds = event.timestamp,
                                 )
-                            } else {
-                                CalendarHelper.openScheduleNext(
+                                isFuture -> {
+                                    vm.recordPendingCalendarLink(event.id)
+                                    CalendarHelper.openAddEvent(
+                                        context = ctx,
+                                        type = type,
+                                        event = event,
+                                    )
+                                }
+                                else -> CalendarHelper.openScheduleNext(
                                     context = ctx,
                                     type = type,
                                     events = snapshot.events,
@@ -638,7 +643,11 @@ private fun DetailPane(
                 ) {
                     Icon(
                         Icons.Outlined.CalendarEventIcon,
-                        if (isFuture) "Add event to Google Calendar" else "Schedule next in Google Calendar",
+                        when {
+                            isFuture && linkedCalendarId != null -> "Open event in Google Calendar"
+                            isFuture -> "Add event to Google Calendar"
+                            else -> "Schedule next in Google Calendar"
+                        },
                     )
                 }
                 IconButton(onClick = onEdit, enabled = event != null) { Icon(Icons.Filled.Edit, "Edit event") }

@@ -160,35 +160,35 @@ fun EventEditor(
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    var typeId by remember { mutableStateOf(initial.typeId ?: types.singleOrNull()?.id) }
-    var dateTime by remember { mutableStateOf(Fmt.local(initial.timestamp)) }
+    var typeId by remember(initial) { mutableStateOf(initial.typeId ?: types.singleOrNull()?.id) }
+    var dateTime by remember(initial) { mutableStateOf(Fmt.local(initial.timestamp)) }
     val timestamp = Fmt.toEpoch(dateTime)
     val isFuture = CalendarHelper.isFutureEvent(timestamp)
     val hasExistingLink = initial.calendarEventId != null || initial.googleTaskId != null
     val showExternalSyncCard = isFuture || hasExistingLink
-    var addToCalendar by remember { mutableStateOf(initial.calendarEventId != null && calendarSyncEnabled) }
-    var addToTasks by remember { mutableStateOf(initial.googleTaskId != null) }
-    var note by remember { mutableStateOf(initial.note) }
-    var lastAutoTemplate by remember { mutableStateOf("") }
-    var valueText by remember {
+    var addToCalendar by remember(initial) { mutableStateOf(initial.calendarEventId != null && calendarSyncEnabled) }
+    var addToTasks by remember(initial) { mutableStateOf(initial.googleTaskId != null) }
+    var note by remember(initial) { mutableStateOf(initial.note) }
+    var lastAutoTemplate by remember(initial) { mutableStateOf("") }
+    var valueText by remember(initial) {
         mutableStateOf(
             initial.numericValue?.let { v ->
                 if (v % 1.0 == 0.0) v.toLong().toString() else v.toString()
             }.orEmpty(),
         )
     }
-    var valueUnit by remember { mutableStateOf(initial.valueUnit) }
-    var lastAutoUnit by remember { mutableStateOf("") }
-    var expiresAt by remember { mutableStateOf(initial.expiresAt) }
-    var isStarred by remember { mutableStateOf(initial.isStarred) }
-    var attachment by remember { mutableStateOf(initial.attachment) }
-    var importing by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var pickDate by remember { mutableStateOf(false) }
-    var pickTime by remember { mutableStateOf(false) }
-    var pickExpiryDate by remember { mutableStateOf(false) }
-    var confirmDelete by remember { mutableStateOf(false) }
-    var photoTarget by remember { mutableStateOf<Pair<Attachment, File>?>(null) }
+    var valueUnit by remember(initial) { mutableStateOf(initial.valueUnit) }
+    var lastAutoUnit by remember(initial) { mutableStateOf("") }
+    var expiresAt by remember(initial) { mutableStateOf(initial.expiresAt) }
+    var isStarred by remember(initial) { mutableStateOf(initial.isStarred) }
+    var attachment by remember(initial) { mutableStateOf(initial.attachment) }
+    var importing by remember(initial) { mutableStateOf(false) }
+    var error by remember(initial) { mutableStateOf<String?>(null) }
+    var pickDate by remember(initial) { mutableStateOf(false) }
+    var pickTime by remember(initial) { mutableStateOf(false) }
+    var pickExpiryDate by remember(initial) { mutableStateOf(false) }
+    var confirmDelete by remember(initial) { mutableStateOf(false) }
+    var photoTarget by remember(initial) { mutableStateOf<Pair<Attachment, File>?>(null) }
 
     val trimmedValue = valueText.trim().replace(",", "")
     val parsedNumericValue = if (trimmedValue.isEmpty()) null else trimmedValue.toDoubleOrNull()
@@ -202,7 +202,7 @@ fun EventEditor(
         if (note.isBlank()) null else TextDateParser.parse(note, nowEpochSeconds())
     }
 
-    LaunchedEffect(isFuture) {
+    LaunchedEffect(initial, isFuture) {
         if (!isFuture) {
             if (initial.calendarEventId == null && addToCalendar) addToCalendar = false
             if (initial.googleTaskId == null && addToTasks) addToTasks = false
@@ -214,7 +214,7 @@ fun EventEditor(
     }
 
     // Auto-fill note template and default unit when creating a new event and switching types.
-    LaunchedEffect(typeId) {
+    LaunchedEffect(initial, typeId) {
         if (initial.id != null) return@LaunchedEffect
         val selectedType = types.firstOrNull { it.id == typeId } ?: return@LaunchedEffect
         val template = selectedType.noteTemplate

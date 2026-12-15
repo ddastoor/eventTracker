@@ -201,6 +201,74 @@ class ExternalScheduleSyncTest {
         )
     }
 
+    @Test
+    fun `selectBestMatchingCalendarEvent prefers freshly created rows over minEventId, prefers Google calendars, and ignores recurring rows`() {
+        val expected = LocalDateTime.of(2026, 12, 18, 14, 0, 0).atZone(utc).toEpochSecond()
+        val exactMs = expected * 1000L
+
+        val candidates = listOf(
+            // Recurring event at exact time with highest ID must be ignored
+            CalendarCandidate(
+                calendarEventId = 900L,
+                title = "Dentist",
+                startMillis = exactMs,
+                accountType = CalendarSyncManager.GOOGLE_ACCOUNT_TYPE,
+                isRecurring = true,
+            ),
+            // Pre-existing Google event at exact time (id <= minEventId)
+            CalendarCandidate(
+                calendarEventId = 500L,
+                title = "Dentist",
+                startMillis = exactMs,
+                accountType = CalendarSyncManager.GOOGLE_ACCOUNT_TYPE,
+            ),
+            // Freshly created LOCAL calendar event at exact time (id > minEventId)
+            CalendarCandidate(
+                calendarEventId = 502L,
+                title = "Dentist",
+                startMillis = exactMs,
+                accountType = "LOCAL",
+            ),
+            // Freshly created GOOGLE calendar event shifted +5m (id > minEventId, com.google -> wins!)
+            CalendarCandidate(
+                calendarEventId = 501L,
+                title = "Dentist",
+                startMillis = (expected + 300L) * 1000L,
+                accountType = CalendarSyncManager.GOOGLE_ACCOUNT_TYPE,
+            ),
+        )
+
+        val winner = ExternalScheduleReconciler.selectBestMatchingCalendarEvent(
+            typeName = "Dentist",
+            expectedTimestampSeconds = expected,
+            candidates = candidates,
+            minEventId = 500L,
+        )
+        assertNotNull(winner)
+        assertEquals(501L, winner!!.calendarEventId)
+
+        // Without minEventId, Google account still beats local account even if local is slightly closer
+        val googleOverLocal = ExternalScheduleReconciler.selectBestMatchingCalendarEvent(
+            typeName = "Dentist",
+            expectedTimestampSeconds = expected,
+            candidates = listOf(
+                CalendarCandidate(
+                    calendarEventId = 600L,
+                    title = "Dentist",
+                    startMillis = exactMs,
+                    accountType = "LOCAL",
+                ),
+                CalendarCandidate(
+                    calendarEventId = 599L,
+                    title = "Dentist",
+                    startMillis = (expected + 120L) * 1000L,
+                    accountType = CalendarSyncManager.GOOGLE_ACCOUNT_TYPE,
+                ),
+            ),
+        )
+        assertEquals(599L, googleOverLocal?.calendarEventId)
+    }
+
     // ---------------------------------------------------------------- GoogleTasksApi
 
     @Test
@@ -807,5 +875,648 @@ class FutureEventAlertReceiverTest {
         awaitCondition { repo.snapshot.value.events.none { it.id == "e_autolink_1" } }
         Thread.sleep(100)
         assertTrue("deleteEvent must not delete Calendar row when calendarSyncEnabled is false", deletedEventIds.isEmpty())
+    }
+
+    private data class StrictCalEntry(
+        val id: Long,
+        val accountName: String,
+        val accountType: String,
+        val isPrimary: Int = 0,
+        val accessLevel: Int = android.provider.CalendarContract.Calendars.CAL_ACCESS_OWNER,
+        val visible: Int = 1,
+        val syncEvents: Int = 1,
+    )
+
+    private data class StrictEventRow(
+        val id: Long,
+        var calendarId: Long,
+        var title: String,
+        var dtStart: Long,
+        var dtEnd: Long? = null,
+        var duration: String? = null,
+        var rrule: String? = null,
+        var rdate: String? = null,
+        var allDay: Int = 0,
+        var deleted: Int = 0,
+        var status: Int = android.provider.CalendarContract.Events.STATUS_CONFIRMED,
+        var hasAlarm: Int = 0,
+    )
+
+    private data class StrictReminderRow(
+        val id: Long,
+        val eventId: Long,
+        val minutes: Int,
+        val method: Int,
+    )
+
+    private fun createStrictFakeCalendarProvider(
+        calendars: MutableList<StrictCalEntry>,
+        events: MutableMap<Long, StrictEventRow>,
+        reminders: MutableList<StrictReminderRow>,
+        recordedUpdates: MutableList<Pair<Long, android.content.ContentValues>>,
+    ): android.content.ContentProvider = object : android.content.ContentProvider() {
+        override fun onCreate(): Boolean = true
+
+        override fun query(
+            uri: android.net.Uri,
+            projection: Array<out String>?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+            sortOrder: String?,
+        ): android.database.Cursor? {
+            if (uri == android.provider.CalendarContract.Calendars.CONTENT_URI) {
+                val filterId = if (selection?.contains("${android.provider.CalendarContract.Calendars._ID} = ?") == true) {
+                    selectionArgs?.getOrNull(0)?.toLongOrNull()
+                } else {
+                    null
+                }
+                return android.database.MatrixCursor(
+                    arrayOf(
+                        android.provider.CalendarContract.Calendars._ID,
+                        android.provider.CalendarContract.Calendars.ACCOUNT_NAME,
+                        android.provider.CalendarContract.Calendars.ACCOUNT_TYPE,
+                        android.provider.CalendarContract.Calendars.IS_PRIMARY,
+                        android.provider.CalendarContract.Calendars.CALENDAR_ACCESS_LEVEL,
+                        android.provider.CalendarContract.Calendars.VISIBLE,
+                        android.provider.CalendarContract.Calendars.SYNC_EVENTS,
+                    ),
+                ).apply {
+                    for (cal in calendars) {
+                        if (filterId != null && cal.id != filterId) continue
+                        addRow(
+                            arrayOf<Any>(
+                                cal.id,
+                                cal.accountName,
+                                cal.accountType,
+                                cal.isPrimary,
+                                cal.accessLevel,
+                                cal.visible,
+                                cal.syncEvents,
+                            ),
+                        )
+                    }
+                }
+            }
+            if (uri == android.provider.CalendarContract.Events.CONTENT_URI) {
+                val minMs = selectionArgs?.getOrNull(0)?.toLongOrNull() ?: Long.MIN_VALUE
+                val maxMs = selectionArgs?.getOrNull(1)?.toLongOrNull() ?: Long.MAX_VALUE
+                return android.database.MatrixCursor(
+                    arrayOf(
+                        android.provider.CalendarContract.Events._ID,
+                        android.provider.CalendarContract.Events.TITLE,
+                        android.provider.CalendarContract.Events.DTSTART,
+                        android.provider.CalendarContract.Events.DELETED,
+                        android.provider.CalendarContract.Events.STATUS,
+                        android.provider.CalendarContract.Events.CALENDAR_ID,
+                        android.provider.CalendarContract.Events.RRULE,
+                        android.provider.CalendarContract.Events.RDATE,
+                    ),
+                ).apply {
+                    for (row in events.values) {
+                        if (row.dtStart in minMs..maxMs) {
+                            addRow(
+                                arrayOf<Any?>(
+                                    row.id,
+                                    row.title,
+                                    row.dtStart,
+                                    row.deleted,
+                                    row.status,
+                                    row.calendarId,
+                                    row.rrule,
+                                    row.rdate,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+            if (uri.toString().startsWith("${android.provider.CalendarContract.Events.CONTENT_URI}/")) {
+                val rowId = android.content.ContentUris.parseId(uri)
+                return android.database.MatrixCursor(
+                    arrayOf(
+                        android.provider.CalendarContract.Events._ID,
+                        android.provider.CalendarContract.Events.CALENDAR_ID,
+                        android.provider.CalendarContract.Events.DTSTART,
+                        android.provider.CalendarContract.Events.DTEND,
+                        android.provider.CalendarContract.Events.DURATION,
+                        android.provider.CalendarContract.Events.RRULE,
+                        android.provider.CalendarContract.Events.RDATE,
+                        android.provider.CalendarContract.Events.ALL_DAY,
+                        android.provider.CalendarContract.Events.DELETED,
+                        android.provider.CalendarContract.Events.STATUS,
+                        android.provider.CalendarContract.Events.HAS_ALARM,
+                    ),
+                ).apply {
+                    events[rowId]?.let { row ->
+                        addRow(
+                            arrayOf<Any?>(
+                                row.id,
+                                row.calendarId,
+                                row.dtStart,
+                                row.dtEnd,
+                                row.duration,
+                                row.rrule,
+                                row.rdate,
+                                row.allDay,
+                                row.deleted,
+                                row.status,
+                                row.hasAlarm,
+                            ),
+                        )
+                    }
+                }
+            }
+            if (uri == android.provider.CalendarContract.Reminders.CONTENT_URI) {
+                val eventId = selectionArgs?.getOrNull(0)?.toLongOrNull()
+                return android.database.MatrixCursor(
+                    arrayOf(
+                        android.provider.CalendarContract.Reminders._ID,
+                        android.provider.CalendarContract.Reminders.EVENT_ID,
+                        android.provider.CalendarContract.Reminders.MINUTES,
+                        android.provider.CalendarContract.Reminders.METHOD,
+                    ),
+                ).apply {
+                    for (rem in reminders) {
+                        if (eventId == null || rem.eventId == eventId) {
+                            addRow(arrayOf<Any>(rem.id, rem.eventId, rem.minutes, rem.method))
+                        }
+                    }
+                }
+            }
+            return null
+        }
+
+        override fun getType(uri: android.net.Uri): String? = null
+
+        override fun insert(uri: android.net.Uri, values: android.content.ContentValues?): android.net.Uri? {
+            val copy = android.content.ContentValues(values)
+            if (uri == android.provider.CalendarContract.Reminders.CONTENT_URI) {
+                val nextId = (reminders.maxOfOrNull { it.id } ?: 0L) + 1L
+                reminders += StrictReminderRow(
+                    id = nextId,
+                    eventId = copy.getAsLong(android.provider.CalendarContract.Reminders.EVENT_ID) ?: -1L,
+                    minutes = copy.getAsInteger(android.provider.CalendarContract.Reminders.MINUTES) ?: 0,
+                    method = copy.getAsInteger(android.provider.CalendarContract.Reminders.METHOD) ?: 0,
+                )
+                return android.content.ContentUris.withAppendedId(uri, nextId)
+            }
+            return null
+        }
+
+        override fun delete(uri: android.net.Uri, selection: String?, selectionArgs: Array<out String>?): Int {
+            if (uri == android.provider.CalendarContract.Reminders.CONTENT_URI) {
+                val eventId = selectionArgs?.getOrNull(0)?.toLongOrNull() ?: return 0
+                val before = reminders.size
+                reminders.removeAll { it.eventId == eventId }
+                return before - reminders.size
+            }
+            return 0
+        }
+
+        override fun update(
+            uri: android.net.Uri,
+            values: android.content.ContentValues?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+        ): Int {
+            if (!uri.toString().startsWith("${android.provider.CalendarContract.Events.CONTENT_URI}/")) return 0
+            val rowId = android.content.ContentUris.parseId(uri)
+            val existing = events[rowId] ?: return 0
+            if (selection != null && selection.contains("!= 1") && existing.deleted == 1) {
+                return 0
+            }
+            val copy = android.content.ContentValues(values)
+
+            // Enforce Android CalendarProvider2 strict invariants!
+            val mergedDtStart = if (copy.containsKey(android.provider.CalendarContract.Events.DTSTART)) {
+                copy.getAsLong(android.provider.CalendarContract.Events.DTSTART) ?: existing.dtStart
+            } else {
+                existing.dtStart
+            }
+            val mergedDtEnd = if (copy.containsKey(android.provider.CalendarContract.Events.DTEND)) {
+                copy.getAsLong(android.provider.CalendarContract.Events.DTEND)
+            } else {
+                existing.dtEnd
+            }
+            val mergedDuration = if (copy.containsKey(android.provider.CalendarContract.Events.DURATION)) {
+                copy.getAsString(android.provider.CalendarContract.Events.DURATION)
+            } else {
+                existing.duration
+            }
+            val mergedAllDay = if (copy.containsKey(android.provider.CalendarContract.Events.ALL_DAY)) {
+                copy.getAsInteger(android.provider.CalendarContract.Events.ALL_DAY) ?: 0
+            } else {
+                existing.allDay
+            }
+            if (mergedDtEnd != null && !mergedDuration.isNullOrBlank()) {
+                throw IllegalArgumentException("Cannot specify both DTEND and DURATION")
+            }
+            val isRecurring = !existing.rrule.isNullOrBlank() || !existing.rdate.isNullOrBlank()
+            if (isRecurring && mergedDtEnd != null) {
+                throw IllegalArgumentException("Recurring event cannot have DTEND")
+            }
+            if (mergedAllDay == 1 && mergedDtStart % 86_400_000L != 0L) {
+                throw IllegalArgumentException("All day events must start at midnight UTC")
+            }
+
+            recordedUpdates += rowId to copy
+            existing.dtStart = mergedDtStart
+            existing.dtEnd = mergedDtEnd
+            existing.duration = mergedDuration
+            existing.allDay = mergedAllDay
+            copy.getAsString(android.provider.CalendarContract.Events.TITLE)?.let { existing.title = it }
+            copy.getAsInteger(android.provider.CalendarContract.Events.HAS_ALARM)?.let { existing.hasAlarm = it }
+            return 1
+        }
+    }
+
+    @Test
+    fun `postponing synced event by 5 minutes preserves custom duration, clears DURATION and ALL_DAY, requests sync, and preserves custom reminders`() {
+        val app = org.robolectric.RuntimeEnvironment.getApplication() as FutureAlertTestApp
+        org.robolectric.Shadows.shadowOf(app).grantPermissions(
+            android.Manifest.permission.READ_CALENDAR,
+            android.Manifest.permission.WRITE_CALENDAR,
+        )
+
+        val baseStartSec = io.github.ddastoor.eventtracker.data.nowEpochSeconds() + 3_600L
+        val baseStartMs = baseStartSec * 1000L
+        val customDurationMs = 1_800_000L // 30-minute appointment
+        val calendars = mutableListOf(
+            StrictCalEntry(
+                id = 20L,
+                accountName = "me@gmail.com",
+                accountType = CalendarSyncManager.GOOGLE_ACCOUNT_TYPE,
+                isPrimary = 1,
+            ),
+        )
+        // Event 101 has custom 30m duration, stale DURATION + ALL_DAY = 1, and a custom 15-min reminder
+        // Event 102 has zero reminders -> should receive 0-min METHOD_ALERT reminder on update
+        val events = mutableMapOf(
+            101L to StrictEventRow(
+                id = 101L,
+                calendarId = 20L,
+                title = "Dentist",
+                dtStart = baseStartMs,
+                dtEnd = baseStartMs + customDurationMs,
+                duration = "PT1800S",
+                allDay = 1,
+                hasAlarm = 1,
+            ),
+            102L to StrictEventRow(
+                id = 102L,
+                calendarId = 20L,
+                title = "Dentist",
+                dtStart = baseStartMs,
+                dtEnd = baseStartMs + customDurationMs,
+                hasAlarm = 0,
+            ),
+        )
+        val reminders = mutableListOf(
+            StrictReminderRow(
+                id = 1L,
+                eventId = 101L,
+                minutes = 15,
+                method = android.provider.CalendarContract.Reminders.METHOD_ALERT,
+            ),
+        )
+        val recordedUpdates = mutableListOf<Pair<Long, android.content.ContentValues>>()
+        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal(
+            android.provider.CalendarContract.AUTHORITY,
+            createStrictFakeCalendarProvider(calendars, events, reminders, recordedUpdates),
+        )
+
+        val dentist = io.github.ddastoor.eventtracker.data.EventType("dentist", "Dentist", 0xFF7B4FC9, "🦷", true, 100)
+        val postponedSec = baseStartSec + 300L // +5 minutes!
+
+        // 1. Update event 101 (+5 min) -> preserves 30-min duration, clears DURATION & ALL_DAY, preserves 15-min reminder, requests sync
+        val result101 = CalendarSyncManager.upsertCalendarEventDetailed(
+            context = app,
+            accountEmail = "me@gmail.com",
+            type = dentist,
+            event = Event("e101", postponedSec, "dentist", note = "Running 5m late", calendarEventId = 101L),
+        )
+        assertEquals(101L, result101.calendarEventId)
+        assertTrue(result101.updatedInPlace)
+        org.junit.Assert.assertFalse(result101.rowMissingOrDeleted)
+        assertTrue("Expected ContentResolver.requestSync to be triggered", result101.syncRequested)
+
+        val update101 = recordedUpdates.single { it.first == 101L }.second
+        assertEquals(baseStartMs + 300_000L, update101.getAsLong(android.provider.CalendarContract.Events.DTSTART))
+        assertEquals(
+            baseStartMs + 300_000L + customDurationMs,
+            update101.getAsLong(android.provider.CalendarContract.Events.DTEND),
+        )
+        assertTrue(
+            "DURATION key must be explicitly nulled on non-recurring update",
+            update101.containsKey(android.provider.CalendarContract.Events.DURATION) &&
+                update101.get(android.provider.CalendarContract.Events.DURATION) == null,
+        )
+        assertEquals(0, update101.getAsInteger(android.provider.CalendarContract.Events.ALL_DAY))
+        assertEquals(1, update101.getAsInteger(android.provider.CalendarContract.Events.HAS_ALARM))
+        // Custom 15-min reminder preserved untouched!
+        val rem101 = reminders.filter { it.eventId == 101L }
+        assertEquals(1, rem101.size)
+        assertEquals(15, rem101.single().minutes)
+
+        // 2. Update event 102 (which had ZERO reminders) -> receives 0-min METHOD_ALERT reminder
+        val result102 = CalendarSyncManager.upsertCalendarEventDetailed(
+            context = app,
+            accountEmail = "me@gmail.com",
+            type = dentist,
+            event = Event("e102", postponedSec, "dentist", note = "No prior reminder", calendarEventId = 102L),
+        )
+        assertEquals(102L, result102.calendarEventId)
+        val rem102 = reminders.filter { it.eventId == 102L }
+        assertEquals(1, rem102.size)
+        assertEquals(0, rem102.single().minutes)
+        assertEquals(android.provider.CalendarContract.Reminders.METHOD_ALERT, rem102.single().method)
+    }
+
+    @Test
+    fun `updating recurring linked event sets DURATION and nulls DTEND without IllegalArgumentException`() {
+        val app = org.robolectric.RuntimeEnvironment.getApplication() as FutureAlertTestApp
+        org.robolectric.Shadows.shadowOf(app).grantPermissions(
+            android.Manifest.permission.READ_CALENDAR,
+            android.Manifest.permission.WRITE_CALENDAR,
+        )
+
+        val baseStartSec = io.github.ddastoor.eventtracker.data.nowEpochSeconds() + 3_600L
+        val calendars = mutableListOf(
+            StrictCalEntry(
+                id = 20L,
+                accountName = "me@gmail.com",
+                accountType = CalendarSyncManager.GOOGLE_ACCOUNT_TYPE,
+                isPrimary = 1,
+            ),
+        )
+        val events = mutableMapOf(
+            201L to StrictEventRow(
+                id = 201L,
+                calendarId = 20L,
+                title = "Standup",
+                dtStart = baseStartSec * 1000L,
+                dtEnd = null,
+                duration = "PT900S",
+                rrule = "FREQ=WEEKLY;BYDAY=MO",
+            ),
+        )
+        val reminders = mutableListOf<StrictReminderRow>()
+        val recordedUpdates = mutableListOf<Pair<Long, android.content.ContentValues>>()
+        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal(
+            android.provider.CalendarContract.AUTHORITY,
+            createStrictFakeCalendarProvider(calendars, events, reminders, recordedUpdates),
+        )
+
+        val standup = io.github.ddastoor.eventtracker.data.EventType("standup", "Standup", 0xFF1E5AA8, "🗓️", true, 100)
+        val postponedSec = baseStartSec + 300L
+
+        val result = CalendarSyncManager.upsertCalendarEventDetailed(
+            context = app,
+            accountEmail = "me@gmail.com",
+            type = standup,
+            event = Event("e_rec_1", postponedSec, "standup", calendarEventId = 201L),
+        )
+        assertEquals(201L, result.calendarEventId)
+        assertTrue(result.updatedInPlace)
+        val updateValues = recordedUpdates.single().second
+        assertEquals("PT900S", updateValues.getAsString(android.provider.CalendarContract.Events.DURATION))
+        assertTrue(
+            "DTEND key must be explicitly nulled on recurring update",
+            updateValues.containsKey(android.provider.CalendarContract.Events.DTEND) &&
+                updateValues.get(android.provider.CalendarContract.Events.DTEND) == null,
+        )
+        assertEquals(postponedSec * 1000L, events[201L]!!.dtStart)
+        assertNull(events[201L]!!.dtEnd)
+        assertEquals("PT900S", events[201L]!!.duration)
+    }
+
+    @Test
+    fun `updating soft-deleted or canceled linked calendar row clears stale link, skips tombstone update, and falls back to composer`() = runBlocking {
+        val app = org.robolectric.RuntimeEnvironment.getApplication() as FutureAlertTestApp
+        org.robolectric.Shadows.shadowOf(app).grantPermissions(
+            android.Manifest.permission.READ_CALENDAR,
+            android.Manifest.permission.WRITE_CALENDAR,
+        )
+
+        val baseStartSec = io.github.ddastoor.eventtracker.data.nowEpochSeconds() + 3_600L
+        val calendars = mutableListOf(
+            StrictCalEntry(
+                id = 20L,
+                accountName = "me@gmail.com",
+                accountType = CalendarSyncManager.GOOGLE_ACCOUNT_TYPE,
+                isPrimary = 1,
+            ),
+        )
+        val events = mutableMapOf(
+            301L to StrictEventRow(
+                id = 301L,
+                calendarId = 20L,
+                title = "Dentist",
+                dtStart = baseStartSec * 1000L,
+                dtEnd = (baseStartSec + 3600L) * 1000L,
+                deleted = 1,
+            ),
+            302L to StrictEventRow(
+                id = 302L,
+                calendarId = 20L,
+                title = "Dentist",
+                dtStart = baseStartSec * 1000L,
+                dtEnd = (baseStartSec + 3600L) * 1000L,
+                deleted = 0,
+                status = android.provider.CalendarContract.Events.STATUS_CANCELED,
+            ),
+        )
+        val reminders = mutableListOf<StrictReminderRow>()
+        val recordedUpdates = mutableListOf<Pair<Long, android.content.ContentValues>>()
+        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal(
+            android.provider.CalendarContract.AUTHORITY,
+            createStrictFakeCalendarProvider(calendars, events, reminders, recordedUpdates),
+        )
+
+        val dentist = io.github.ddastoor.eventtracker.data.EventType("dentist", "Dentist", 0xFF7B4FC9, "🦷", true, 100)
+        val container = app.container
+        container.repository.submit(io.github.ddastoor.eventtracker.data.Op.UpsertType(dentist))
+        awaitCondition { container.repository.snapshot.value.type("dentist") != null }
+        container.setCalendarSyncEnabled(true)
+
+        // 1. Direct upsert on DELETED = 1 tombstone returns rowMissingOrDeleted without mutating provider
+        val deletedDirect = CalendarSyncManager.upsertCalendarEventDetailed(
+            context = app,
+            accountEmail = "me@gmail.com",
+            type = dentist,
+            event = Event("e_del", baseStartSec + 300L, "dentist", calendarEventId = 301L),
+        )
+        assertNull(deletedDirect.calendarEventId)
+        assertTrue(deletedDirect.rowMissingOrDeleted)
+        assertTrue("Must not update tombstone row", recordedUpdates.isEmpty())
+
+        // 2. Direct upsert on STATUS_CANCELED returns rowMissingOrDeleted without mutating provider
+        val canceledDirect = CalendarSyncManager.upsertCalendarEventDetailed(
+            context = app,
+            accountEmail = "me@gmail.com",
+            type = dentist,
+            event = Event("e_can", baseStartSec + 300L, "dentist", calendarEventId = 302L),
+        )
+        assertNull(canceledDirect.calendarEventId)
+        assertTrue(canceledDirect.rowMissingOrDeleted)
+        assertTrue("Must not update canceled row", recordedUpdates.isEmpty())
+
+        // 3. saveEventWithExternalSync clears stale calendarEventId, sets calendarSynced=false, fallbackCalendarIntent=true
+        val outcome = container.saveEventWithExternalSync(
+            event = Event("e_tombstone", baseStartSec + 300L, "dentist", calendarEventId = 301L),
+            type = dentist,
+            syncCalendar = true,
+            syncTasks = false,
+        )
+        org.junit.Assert.assertFalse(outcome.calendarSynced)
+        assertTrue(outcome.fallbackCalendarIntent)
+        assertNull("Stale calendarEventId must be cleared", outcome.event.calendarEventId)
+        assertTrue("Should queue pending auto-link for re-linking", "e_tombstone" in container.pendingCalendarLinkIds())
+        awaitCondition {
+            val saved = container.repository.snapshot.value.events.firstOrNull { it.id == "e_tombstone" }
+            saved != null && saved.calendarEventId == null
+        }
+
+        // 4. pullExternalScheduleChanges also detects STATUS_CANCELED and clears stale link
+        container.repository.submit(
+            io.github.ddastoor.eventtracker.data.Op.UpsertEvent(
+                Event("e_canceled_pull", baseStartSec, "dentist", calendarEventId = 302L),
+            ),
+        )
+        awaitCondition {
+            container.repository.snapshot.value.events.any { it.id == "e_canceled_pull" && it.calendarEventId == 302L }
+        }
+        container.pullExternalScheduleChanges()
+        awaitCondition {
+            container.repository.snapshot.value.events.firstOrNull { it.id == "e_canceled_pull" }?.calendarEventId == null
+        }
+    }
+
+    @Test
+    fun `saveEventWithExternalSync with syncCalendar false on linked event does not push to Calendar`() = runBlocking {
+        val app = org.robolectric.RuntimeEnvironment.getApplication() as FutureAlertTestApp
+        org.robolectric.Shadows.shadowOf(app).grantPermissions(
+            android.Manifest.permission.READ_CALENDAR,
+            android.Manifest.permission.WRITE_CALENDAR,
+        )
+
+        val baseStartSec = io.github.ddastoor.eventtracker.data.nowEpochSeconds() + 3_600L
+        val calendars = mutableListOf(
+            StrictCalEntry(
+                id = 20L,
+                accountName = "me@gmail.com",
+                accountType = CalendarSyncManager.GOOGLE_ACCOUNT_TYPE,
+                isPrimary = 1,
+            ),
+        )
+        val events = mutableMapOf(
+            401L to StrictEventRow(
+                id = 401L,
+                calendarId = 20L,
+                title = "Dentist",
+                dtStart = baseStartSec * 1000L,
+                dtEnd = (baseStartSec + 3600L) * 1000L,
+            ),
+        )
+        val recordedUpdates = mutableListOf<Pair<Long, android.content.ContentValues>>()
+        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal(
+            android.provider.CalendarContract.AUTHORITY,
+            createStrictFakeCalendarProvider(calendars, events, mutableListOf(), recordedUpdates),
+        )
+
+        val dentist = io.github.ddastoor.eventtracker.data.EventType("dentist", "Dentist", 0xFF7B4FC9, "🦷", true, 100)
+        val container = app.container
+        container.repository.submit(io.github.ddastoor.eventtracker.data.Op.UpsertType(dentist))
+        awaitCondition { container.repository.snapshot.value.type("dentist") != null }
+        container.setCalendarSyncEnabled(true)
+
+        val outcome = container.saveEventWithExternalSync(
+            event = Event("e_no_push", baseStartSec + 300L, "dentist", calendarEventId = 401L),
+            type = dentist,
+            syncCalendar = false,
+            syncTasks = false,
+        )
+        org.junit.Assert.assertFalse(outcome.calendarSynced)
+        org.junit.Assert.assertFalse(outcome.fallbackCalendarIntent)
+        assertEquals(401L, outcome.event.calendarEventId)
+        assertTrue("Calendar must NOT be updated when syncCalendar is false", recordedUpdates.isEmpty())
+    }
+
+    @Test
+    fun `findPrimaryCalendarId ranks Google primary calendar ahead of local, read-only, hidden, and unsynced calendars`() {
+        val app = org.robolectric.RuntimeEnvironment.getApplication() as FutureAlertTestApp
+        val calendars = mutableListOf(
+            // Local primary calendar — must lose to com.google
+            StrictCalEntry(id = 1L, accountName = "local", accountType = android.provider.CalendarContract.ACCOUNT_TYPE_LOCAL, isPrimary = 1),
+            // Read-only Google calendar — must be skipped
+            StrictCalEntry(
+                id = 2L,
+                accountName = "me@gmail.com",
+                accountType = CalendarSyncManager.GOOGLE_ACCOUNT_TYPE,
+                isPrimary = 1,
+                accessLevel = android.provider.CalendarContract.Calendars.CAL_ACCESS_READ,
+            ),
+            // Unsynced Google calendar — must be skipped
+            StrictCalEntry(
+                id = 3L,
+                accountName = "me@gmail.com",
+                accountType = CalendarSyncManager.GOOGLE_ACCOUNT_TYPE,
+                isPrimary = 1,
+                syncEvents = 0,
+            ),
+            // Secondary writable Google calendar for account
+            StrictCalEntry(id = 4L, accountName = "me@gmail.com", accountType = CalendarSyncManager.GOOGLE_ACCOUNT_TYPE, isPrimary = 0),
+            // Primary writable synced Google calendar for signed-in account — must win!
+            StrictCalEntry(id = 5L, accountName = "me@gmail.com", accountType = CalendarSyncManager.GOOGLE_ACCOUNT_TYPE, isPrimary = 1),
+        )
+        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal(
+            android.provider.CalendarContract.AUTHORITY,
+            createStrictFakeCalendarProvider(calendars, mutableMapOf(), mutableListOf(), mutableListOf()),
+        )
+
+        assertEquals(5L, CalendarSyncManager.findPrimaryCalendarId(app.contentResolver, "me@gmail.com"))
+        // If another email is passed, still prefers Google primary (5L) over local primary (1L)
+        assertEquals(5L, CalendarSyncManager.findPrimaryCalendarId(app.contentResolver, "other@gmail.com"))
+    }
+
+    @Test
+    fun `FutureEventAlertReceiver postponement shifts past event from now and keeps updated future alarm scheduled`() {
+        val app = org.robolectric.RuntimeEnvironment.getApplication() as FutureAlertTestApp
+        val repo = app.container.repository
+        val nowBefore = io.github.ddastoor.eventtracker.data.nowEpochSeconds()
+        val twoHoursAgo = nowBefore - 7_200L
+        val dentist = io.github.ddastoor.eventtracker.data.EventType("dentist", "Dentist", 0xFF7B4FC9, "🦷", true, 100)
+        val pastEvent = Event(id = "e_past_snooze", timestamp = twoHoursAgo, typeId = "dentist", note = "Late snooze")
+
+        repo.submit(io.github.ddastoor.eventtracker.data.Op.UpsertType(dentist))
+        repo.submit(io.github.ddastoor.eventtracker.data.Op.UpsertEvent(pastEvent))
+        awaitCondition { repo.snapshot.value.events.any { it.id == "e_past_snooze" } }
+
+        val receiver = io.github.ddastoor.eventtracker.reminders.FutureEventAlertReceiver()
+        receiver.onReceive(
+            app,
+            android.content.Intent(io.github.ddastoor.eventtracker.reminders.FutureEventAlertReceiver.ACTION_POSTPONE_FUTURE_EVENT).apply {
+                putExtra(io.github.ddastoor.eventtracker.reminders.FutureEventAlertReceiver.EXTRA_EVENT_ID, "e_past_snooze")
+                putExtra(io.github.ddastoor.eventtracker.reminders.FutureEventAlertReceiver.EXTRA_DELAY_SECONDS, 3_600L)
+                putExtra(io.github.ddastoor.eventtracker.reminders.FutureEventAlertReceiver.EXTRA_NOTIFICATION_ID, 70_099)
+            },
+        )
+
+        awaitCondition {
+            val updated = repo.snapshot.value.events.firstOrNull { it.id == "e_past_snooze" }
+            updated != null && updated.timestamp >= nowBefore + 3_590L
+        }
+        val postponed = repo.snapshot.value.events.single { it.id == "e_past_snooze" }
+        assertTrue(
+            "Snoozing a past notification must schedule at least now + 1h, not oldTs + 1h",
+            postponed.timestamp >= nowBefore + 3_590L,
+        )
+
+        val am = app.getSystemService(android.app.AlarmManager::class.java)
+        val scheduled = org.robolectric.Shadows.shadowOf(am).scheduledAlarms
+        assertTrue(
+            "Updated future alarm must remain scheduled at the postponed timestamp",
+            scheduled.any { it.triggerAtMs == postponed.timestamp * 1000L },
+        )
     }
 }

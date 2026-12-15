@@ -20,6 +20,7 @@ import io.github.ddastoor.eventtracker.stats.DueStatus
 import io.github.ddastoor.eventtracker.stats.EventDelta
 import io.github.ddastoor.eventtracker.stats.ExpiryCalculator
 import io.github.ddastoor.eventtracker.stats.ExpiryStatus
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
@@ -92,12 +93,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun authorizeTasks(): AuthorizationResult = auth.authorizeTasks()
 
+    /**
+     * Executes [AppContainer.saveEventWithExternalSync] on [AppContainer.scope] so screen
+     * rotation or UI disposal never cancels an in-flight Google Calendar or Google Tasks update.
+     */
     suspend fun saveEventWithExternalSync(
         event: Event,
         type: EventType?,
         syncCalendar: Boolean,
         syncTasks: Boolean,
-    ): ExternalSyncOutcome = container.saveEventWithExternalSync(event, type, syncCalendar, syncTasks)
+    ): ExternalSyncOutcome = container.scope.async {
+        container.saveEventWithExternalSync(event, type, syncCalendar, syncTasks)
+    }.await()
 
     fun recordPendingCalendarLink(eventId: String) = container.recordPendingCalendarLink(eventId)
 

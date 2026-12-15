@@ -1,6 +1,7 @@
 package io.github.ddastoor.eventtracker.integrations
 
 import android.app.Activity
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.provider.CalendarContract
@@ -41,6 +42,28 @@ object CalendarHelper {
         type: EventType,
         event: Event,
     ): Boolean = launchCalendarIntent(context, buildAddEventIntent(type, event))
+
+    fun buildViewEventIntent(
+        calendarEventId: Long,
+        startEpochSeconds: Long,
+        endEpochSeconds: Long = startEpochSeconds + 3600L,
+    ): Intent {
+        val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, calendarEventId)
+        return Intent(Intent.ACTION_VIEW, uri).apply {
+            putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, startEpochSeconds * 1000L)
+            putExtra(CalendarContract.EXTRA_EVENT_END_TIME, endEpochSeconds * 1000L)
+        }
+    }
+
+    fun openViewEvent(
+        context: Context,
+        calendarEventId: Long,
+        startEpochSeconds: Long,
+        endEpochSeconds: Long = startEpochSeconds + 3600L,
+    ): Boolean = launchCalendarIntent(
+        context,
+        buildViewEventIntent(calendarEventId, startEpochSeconds, endEpochSeconds),
+    )
 
     fun buildScheduleNextIntent(
         type: EventType,

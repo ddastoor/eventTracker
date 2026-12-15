@@ -392,10 +392,16 @@ fun MainScreen(
                         }
                     },
                     onOpenCalendarForEvent = { event, type ->
-                        if (calendarSyncEnabled && event.calendarEventId == null) {
-                            vm.recordPendingCalendarLink(event.id)
+                        val linkedCalId = event.calendarEventId
+                        val opened = if (linkedCalId != null) {
+                            CalendarHelper.openViewEvent(ctx, linkedCalId, event.timestamp)
+                        } else {
+                            if (calendarSyncEnabled) {
+                                vm.recordPendingCalendarLink(event.id)
+                            }
+                            CalendarHelper.openAddEvent(ctx, type, event)
                         }
-                        if (!CalendarHelper.openAddEvent(ctx, type, event)) {
+                        if (!opened) {
                             Toast.makeText(ctx, "No calendar app available", Toast.LENGTH_SHORT).show()
                         }
                     },
@@ -453,10 +459,16 @@ fun MainScreen(
                 futureCalendarSnackbarJob?.cancel()
                 futureCalendarSnackbarJob = null
                 snackbar.currentSnackbarData?.dismiss()
-                if (calendarSyncEnabled && event.calendarEventId == null) {
-                    vm.recordPendingCalendarLink(event.id)
+                val linkedCalId = event.calendarEventId
+                val opened = if (linkedCalId != null) {
+                    CalendarHelper.openViewEvent(ctx, linkedCalId, event.timestamp)
+                } else {
+                    if (calendarSyncEnabled) {
+                        vm.recordPendingCalendarLink(event.id)
+                    }
+                    CalendarHelper.openAddEvent(ctx, type, event)
                 }
-                if (!CalendarHelper.openAddEvent(ctx, type, event)) {
+                if (!opened) {
                     Toast.makeText(ctx, "No calendar app available", Toast.LENGTH_SHORT).show()
                 }
             },
@@ -508,18 +520,36 @@ fun MainScreen(
                             }
                         }
                         outcome.calendarSynced && outcome.tasksSynced -> {
-                            snackbar.currentSnackbarData?.dismiss()
-                            snackbar.showSnackbar(
-                                message = "2-way synced with Calendar & Google Tasks",
-                                duration = SnackbarDuration.Short,
-                            )
+                            futureCalendarSnackbarJob = scope.launch {
+                                snackbar.currentSnackbarData?.dismiss()
+                                val calId = outcome.event.calendarEventId
+                                val r = snackbar.showSnackbar(
+                                    message = "2-way synced with Calendar & Google Tasks",
+                                    actionLabel = if (calId != null) "Open" else null,
+                                    duration = SnackbarDuration.Short,
+                                )
+                                if (r == SnackbarResult.ActionPerformed && calId != null) {
+                                    if (!CalendarHelper.openViewEvent(ctx, calId, outcome.event.timestamp)) {
+                                        Toast.makeText(ctx, "No calendar app available", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
                         }
                         outcome.calendarSynced -> {
-                            snackbar.currentSnackbarData?.dismiss()
-                            snackbar.showSnackbar(
-                                message = "2-way synced with Google Calendar",
-                                duration = SnackbarDuration.Short,
-                            )
+                            futureCalendarSnackbarJob = scope.launch {
+                                snackbar.currentSnackbarData?.dismiss()
+                                val calId = outcome.event.calendarEventId
+                                val r = snackbar.showSnackbar(
+                                    message = "2-way synced with Google Calendar",
+                                    actionLabel = if (calId != null) "Open" else null,
+                                    duration = SnackbarDuration.Short,
+                                )
+                                if (r == SnackbarResult.ActionPerformed && calId != null) {
+                                    if (!CalendarHelper.openViewEvent(ctx, calId, outcome.event.timestamp)) {
+                                        Toast.makeText(ctx, "No calendar app available", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
                         }
                         outcome.tasksSynced -> {
                             snackbar.currentSnackbarData?.dismiss()
@@ -531,16 +561,22 @@ fun MainScreen(
                         !syncCalendar && !syncTasks && CalendarHelper.isFutureEvent(event.timestamp) && type != null -> {
                             futureCalendarSnackbarJob = scope.launch {
                                 snackbar.currentSnackbarData?.dismiss()
+                                val linkedCalId = outcome.event.calendarEventId
                                 val r = snackbar.showSnackbar(
                                     message = "Saved for ${Fmt.dateTime(event.timestamp)}",
-                                    actionLabel = "Add to Calendar",
+                                    actionLabel = if (linkedCalId != null) "Open Calendar" else "Add to Calendar",
                                     duration = SnackbarDuration.Long,
                                 )
                                 if (r == SnackbarResult.ActionPerformed) {
-                                    if (calendarSyncEnabled && event.calendarEventId == null) {
-                                        vm.recordPendingCalendarLink(event.id)
+                                    val opened = if (linkedCalId != null) {
+                                        CalendarHelper.openViewEvent(ctx, linkedCalId, outcome.event.timestamp)
+                                    } else {
+                                        if (calendarSyncEnabled) {
+                                            vm.recordPendingCalendarLink(outcome.event.id)
+                                        }
+                                        CalendarHelper.openAddEvent(ctx, type, outcome.event)
                                     }
-                                    if (!CalendarHelper.openAddEvent(ctx, type, event)) {
+                                    if (!opened) {
                                         Toast.makeText(ctx, "No calendar app available", Toast.LENGTH_SHORT).show()
                                     }
                                 }
