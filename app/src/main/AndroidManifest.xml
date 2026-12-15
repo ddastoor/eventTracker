@@ -47,6 +47,7 @@
                 <data android:scheme="eventtracker" />
                 <data android:host="log" />
                 <data android:host="search" />
+                <data android:host="event" />
             </intent-filter>
 
             <meta-data

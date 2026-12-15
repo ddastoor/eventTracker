@@ -1,6 +1,8 @@
 package io.github.ddastoor.eventtracker.e2e
 
 import android.Manifest
+import android.app.AlarmManager
+import android.app.NotificationManager
 import android.appwidget.AppWidgetManager
 import android.content.Context
 import android.content.Intent
@@ -13,6 +15,7 @@ import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -41,7 +44,9 @@ import io.github.ddastoor.eventtracker.data.SheetsBackend
 import io.github.ddastoor.eventtracker.data.nowEpochSeconds
 import io.github.ddastoor.eventtracker.integrations.QuickLogSheet
 import io.github.ddastoor.eventtracker.integrations.ShortcutsManager
+import io.github.ddastoor.eventtracker.reminders.FutureEventAlertReceiver
 import io.github.ddastoor.eventtracker.reminders.LogEventActionReceiver
+import io.github.ddastoor.eventtracker.reminders.ReminderNotifications
 import io.github.ddastoor.eventtracker.ui.AppRoot
 import io.github.ddastoor.eventtracker.ui.AppViewModel
 import io.github.ddastoor.eventtracker.ui.EventTrackerTheme
@@ -52,6 +57,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -61,6 +67,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowAlarmManager
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -1123,5 +1130,132 @@ class AppEndToEndTest {
         } finally {
             mockServer.shutdown()
         }
+    }
+
+    @Test
+    fun journey14_notificationPostponeOpensEventEditorAndReschedulesReminder() {
+        val zone = ZoneId.systemDefault()
+        val now = nowEpochSeconds()
+        val expectedNewTimestamp = LocalDate.now(zone).plusDays(1).atTime(15, 30, 0).atZone(zone).toEpochSecond()
+
+        val dentist = EventType("dentist", "Dentist", 0xFF7B4FC9, "🦷", true, 100)
+        val haircut = EventType("haircut", "Haircut", 0xFF1E5AA8, "✂️", true, 101)
+        val dueNowEvent = Event(
+            id = "e_due_now",
+            timestamp = now - 60L,
+            typeId = "dentist",
+            note = "Semi-annual checkup",
+        )
+        // Newer event ensures Postpone deep link targets e_due_now specifically, not merely the newest event.
+        val newerHaircut = Event(
+            id = "e_newer_haircut",
+            timestamp = now - 10L,
+            typeId = "haircut",
+            note = "Quick trim",
+        )
+        seedAndSync(types = listOf(dentist, haircut), events = listOf(dueNowEvent, newerHaircut))
+        Shadows.shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        ShadowAlarmManager.setCanScheduleExactAlarms(true)
+        launchAppRoot()
+
+        // 1. Trigger FutureEventAlertReceiver so the upcoming notification is posted in ShadowNotificationManager
+        FutureEventAlertReceiver().onReceive(
+            app,
+            Intent(FutureEventAlertReceiver.ACTION_FUTURE_EVENT_ALERT).apply {
+                putExtra(FutureEventAlertReceiver.EXTRA_EVENT_ID, "e_due_now")
+            },
+        )
+        val nm = app.getSystemService(NotificationManager::class.java)
+        val expectedNotifId = ReminderNotifications.upcomingNotificationId("e_due_now")
+        val posted = Shadows.shadowOf(nm).getNotification(expectedNotifId)
+        assertNotNull("Expected upcoming alert notification to be posted", posted)
+        assertEquals(ReminderNotifications.CHANNEL_UPCOMING, posted!!.channelId)
+        assertEquals(listOf("Done", "Snooze 1h", "Postpone"), posted.actions.map { it.title.toString() })
+
+        // 2. Extract the "Postpone" action's exact saved Intent and deliver it into AppRoot
+        val postponeAction = posted.actions.single { it.title.toString() == "Postpone" }
+        val postponePendingShadow = Shadows.shadowOf(postponeAction.actionIntent)
+        assertTrue("Postpone action must launch Activity directly (no trampoline)", postponePendingShadow.isActivity)
+        incomingIntents.value = postponePendingShadow.savedIntent
+
+        // 3. Assert notification was dismissed and EventEditor opened immediately for that exact event
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("Edit event").fetchSemanticsNodes().isNotEmpty()
+        }
+        assertNull(
+            "Upcoming notification must be cancelled when Postpone opens EventEditor",
+            Shadows.shadowOf(nm).getNotification(expectedNotifId),
+        )
+        compose.onNodeWithText("Edit event").assertIsDisplayed()
+        compose.onNode(hasText("Dentist") and isSelected()).assertIsDisplayed()
+        val noteField = compose.onNode(hasSetTextAction() and hasText("Semi-annual checkup"))
+        noteField.performScrollTo().assertIsDisplayed()
+
+        // 4. Pick a new future date & time via EventEditor's smart "Set to ..." chip and tap Save
+        noteField.performTextReplacement("Semi-annual checkup tomorrow at 3:30 pm")
+        compose.waitForIdle()
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("Set to ", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Set to ", substring = true).performScrollTo().assertIsDisplayed().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Save").performClick()
+
+        // 5. Assert repository timestamp updated, confirmation snackbar shown, exact alarm rescheduled, and Sheets synced
+        compose.waitUntil(5_000) {
+            app.container.repository.snapshot.value.events.firstOrNull { it.id == "e_due_now" }?.timestamp ==
+                expectedNewTimestamp
+        }
+        assertEquals(
+            expectedNewTimestamp,
+            app.container.repository.snapshot.value.events.single { it.id == "e_due_now" }.timestamp,
+        )
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("Saved · reminder set for ", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Saved · reminder set for ", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Add to Calendar").assertIsDisplayed()
+
+        val alarmManager = app.getSystemService(AlarmManager::class.java)
+        @Suppress("DEPRECATION")
+        fun findRescheduledAlarm() = Shadows.shadowOf(alarmManager).scheduledAlarms.firstOrNull { alarm ->
+            alarm.triggerAtMs == expectedNewTimestamp * 1000L &&
+                alarm.operation?.let { Shadows.shadowOf(it).savedIntent }
+                    ?.getStringExtra(FutureEventAlertReceiver.EXTRA_EVENT_ID) == "e_due_now"
+        }
+        awaitCondition { findRescheduledAlarm() != null }
+        val rescheduledAlarm = findRescheduledAlarm()!!
+        assertEquals(AlarmManager.RTC_WAKEUP, rescheduledAlarm.getType())
+        assertEquals(0L, rescheduledAlarm.windowLengthMs)
+        assertTrue(rescheduledAlarm.isAllowWhileIdle)
+
+        runBlocking { app.container.repository.syncNow() }
+        val eventRows = app.google.dump(app.mainSpreadsheetId(), SheetSchema.EVENTS_SHEET).drop(1)
+        val syncedRow = eventRows.single { it[0] == "e_due_now" }
+        assertEquals(expectedNewTimestamp.toString(), syncedRow[1])
+
+        // 6. Verify notification body tap opens the event in EventsScreen (without opening EventEditor)
+        //    and an unknown event deep link displays the "Event not found" snackbar.
+        compose.onNodeWithText("Quick add").performClick()
+        compose.waitForIdle()
+        val bodyIntent = Shadows.shadowOf(posted.contentIntent).savedIntent
+        incomingIntents.value = bodyIntent
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("1 / 2").fetchSemanticsNodes().isNotEmpty()
+        }
+        assertTrue(
+            "Notification body tap should view the event without opening EventEditor",
+            compose.onAllNodesWithText("Edit event").fetchSemanticsNodes().isEmpty(),
+        )
+        compose.onAllNodesWithText("Semi-annual checkup", substring = true).onFirst().assertIsDisplayed()
+
+        incomingIntents.value = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("eventtracker://event?id=deleted_event_id&edit=true"),
+        )
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("Event not found").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Event not found").assertIsDisplayed()
     }
 }

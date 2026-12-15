@@ -92,6 +92,8 @@ import io.github.ddastoor.eventtracker.integrations.CalendarSyncManager
 import io.github.ddastoor.eventtracker.integrations.DeepLinkParser
 import io.github.ddastoor.eventtracker.integrations.NaturalLanguageParser
 import io.github.ddastoor.eventtracker.integrations.ShareHelper
+import io.github.ddastoor.eventtracker.reminders.FutureEventAlertReceiver
+import io.github.ddastoor.eventtracker.reminders.ReminderNotifications
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -190,7 +192,7 @@ fun MainScreen(
         tab = Tab.Events
     }
 
-    LaunchedEffect(incomingIntent, snapshot.types.isNotEmpty(), status.running) {
+    LaunchedEffect(incomingIntent, snapshot.types.isNotEmpty(), snapshot.events, status.running) {
         val intent = incomingIntent ?: return@LaunchedEffect
         val share = ShareHelper.parse(intent)
         if (share != null) {
@@ -213,6 +215,30 @@ fun MainScreen(
                 attachment = imported,
             )
             onIntentConsumed()
+            return@LaunchedEffect
+        }
+
+        val eventAction = DeepLinkParser.parseEvent(intent.data)
+        if (eventAction != null) {
+            val notifId = intent.getIntExtra(FutureEventAlertReceiver.EXTRA_NOTIFICATION_ID, -1)
+            if (notifId > 0) {
+                ReminderNotifications.cancel(ctx, notifId)
+            }
+            val targetEvent = snapshot.events.firstOrNull { it.id == eventAction.eventId }
+            if (targetEvent != null) {
+                tab = Tab.Events
+                selectedEventId = targetEvent.id
+                if (eventAction.openEditor) {
+                    eventDraft = EventDraft.from(targetEvent)
+                }
+                onIntentConsumed()
+            } else if (snapshot.events.isNotEmpty() || !status.running) {
+                onIntentConsumed()
+                scope.launch {
+                    snackbar.currentSnackbarData?.dismiss()
+                    snackbar.showSnackbar("Event not found")
+                }
+            }
             return@LaunchedEffect
         }
 
@@ -546,7 +572,7 @@ fun MainScreen(
                                 snackbar.currentSnackbarData?.dismiss()
                                 val linkedCalId = outcome.event.calendarEventId
                                 val r = snackbar.showSnackbar(
-                                    message = "Saved for ${Fmt.dateTime(event.timestamp)}",
+                                    message = "Saved · reminder set for ${Fmt.dateTime(event.timestamp)}",
                                     actionLabel = if (linkedCalId != null) "Open Calendar" else "Add to Calendar",
                                     duration = SnackbarDuration.Long,
                                 )

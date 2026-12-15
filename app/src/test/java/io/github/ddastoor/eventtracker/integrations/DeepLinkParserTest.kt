@@ -95,4 +95,52 @@ class DeepLinkParserTest {
         assertNull(DeepLinkParser.parseRawSearchUrl("https://search?q=AC"))
         assertNull(DeepLinkParser.parseRawSearchUrl(""))
     }
+
+    @Test
+    fun `parseRawEventUrl parses query, path, and edit variants and rejects invalid urls`() {
+        assertEquals(
+            EventDeepLink(eventId = "evt-1", openEditor = true),
+            DeepLinkParser.parseRawEventUrl("eventtracker://event?id=evt-1&edit=true"),
+        )
+        assertEquals(
+            EventDeepLink(eventId = "evt-2", openEditor = false),
+            DeepLinkParser.parseRawEventUrl("eventtracker://event/evt-2"),
+        )
+        assertEquals(
+            EventDeepLink(eventId = "evt-3", openEditor = true),
+            DeepLinkParser.parseRawEventUrl("eventtracker://event/evt-3?edit=1"),
+        )
+        assertEquals(
+            EventDeepLink(eventId = "evt-4", openEditor = false),
+            DeepLinkParser.parseRawEventUrl("eventtracker://event?id=evt-4&edit=false"),
+        )
+        assertEquals(
+            EventDeepLink(eventId = "evt 5&special", openEditor = true),
+            DeepLinkParser.parseRawEventUrl("eventtracker://event?id=evt+5%26special&edit=1"),
+        )
+
+        assertNull(DeepLinkParser.parseRawEventUrl(""))
+        assertNull(DeepLinkParser.parseRawEventUrl("   "))
+        assertNull(DeepLinkParser.parseRawEventUrl("https://event?id=evt-1"))
+        assertNull(DeepLinkParser.parseRawEventUrl("eventtracker://log?id=evt-1"))
+        assertNull(DeepLinkParser.parseRawEventUrl("eventtracker://event"))
+        assertNull(DeepLinkParser.parseRawEventUrl("eventtracker://event?id=%20%20"))
+        assertNull(DeepLinkParser.parseRawEventUrl("eventtracker://event/"))
+        assertNull(DeepLinkParser.parseRawEventUrl("not a valid ::: uri"))
+    }
+
+    @Test
+    fun `buildEventDeepLink round-trips through parseRawEventUrl for view and edit modes`() {
+        val viewLink = DeepLinkParser.buildEventDeepLink("evt-42", openEditor = false)
+        assertEquals("eventtracker://event?id=evt-42", viewLink)
+        assertEquals(EventDeepLink(eventId = "evt-42", openEditor = false), DeepLinkParser.parseRawEventUrl(viewLink))
+
+        val editLink = DeepLinkParser.buildEventDeepLink("evt/42 & more", openEditor = true)
+        assertTrue(editLink.startsWith("eventtracker://event?id="))
+        assertTrue(editLink.endsWith("&edit=true"))
+        assertEquals(
+            EventDeepLink(eventId = "evt/42 & more", openEditor = true),
+            DeepLinkParser.parseRawEventUrl(editLink),
+        )
+    }
 }
