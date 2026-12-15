@@ -9,8 +9,9 @@ import io.github.ddastoor.eventtracker.data.nowEpochSeconds
 import kotlinx.coroutines.launch
 
 /**
- * Handles exact-time future-event alarm broadcasts and interactive notification actions
- * ("Done", "Snooze 1h", and "Postpone 1d").
+ * Handles exact-time future-event alarm broadcasts and background notification actions
+ * ("Done" and "Snooze 1h"). The "Postpone" action opens [io.github.ddastoor.eventtracker.MainActivity]
+ * directly via an `eventtracker://event` edit deep link so users can pick any new date/time.
  */
 class FutureEventAlertReceiver : BroadcastReceiver() {
 

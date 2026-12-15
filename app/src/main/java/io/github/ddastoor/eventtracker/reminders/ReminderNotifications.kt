@@ -12,10 +12,12 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import io.github.ddastoor.eventtracker.MainActivity
 import io.github.ddastoor.eventtracker.R
 import io.github.ddastoor.eventtracker.data.Event
 import io.github.ddastoor.eventtracker.data.EventType
+import io.github.ddastoor.eventtracker.integrations.DeepLinkParser
 import io.github.ddastoor.eventtracker.stats.DueState
 import io.github.ddastoor.eventtracker.stats.DueStatus
 import io.github.ddastoor.eventtracker.stats.ExpiryState
@@ -232,8 +234,14 @@ object ReminderNotifications {
         ensureChannels(context)
 
         val notificationId = upcomingNotificationId(event.id)
-        val openIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        val openIntent = Intent(
+            Intent.ACTION_VIEW,
+            DeepLinkParser.buildEventDeepLink(event.id, openEditor = false).toUri(),
+            context,
+            MainActivity::class.java,
+        ).apply {
+            putExtra(FutureEventAlertReceiver.EXTRA_NOTIFICATION_ID, notificationId)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
         val openPending = PendingIntent.getActivity(
             context,
@@ -266,13 +274,16 @@ object ReminderNotifications {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val postponeIntent = Intent(context, FutureEventAlertReceiver::class.java).apply {
-            action = FutureEventAlertReceiver.ACTION_POSTPONE_FUTURE_EVENT
-            putExtra(FutureEventAlertReceiver.EXTRA_EVENT_ID, event.id)
-            putExtra(FutureEventAlertReceiver.EXTRA_DELAY_SECONDS, FutureEventAlertReceiver.DELAY_ONE_DAY_SECONDS)
+        val postponeIntent = Intent(
+            Intent.ACTION_VIEW,
+            DeepLinkParser.buildEventDeepLink(event.id, openEditor = true).toUri(),
+            context,
+            MainActivity::class.java,
+        ).apply {
             putExtra(FutureEventAlertReceiver.EXTRA_NOTIFICATION_ID, notificationId)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
-        val postponePending = PendingIntent.getBroadcast(
+        val postponePending = PendingIntent.getActivity(
             context,
             notificationId + 3,
             postponeIntent,
@@ -296,7 +307,7 @@ object ReminderNotifications {
             .setAutoCancel(true)
             .addAction(0, "Done", donePending)
             .addAction(0, "Snooze 1h", snoozePending)
-            .addAction(0, "Postpone 1d", postponePending)
+            .addAction(0, "Postpone", postponePending)
             .build()
 
         runCatching {
@@ -317,7 +328,7 @@ object ReminderNotifications {
 
     private fun quickLogNotificationId(eventId: String): Int = 50_000 + (eventId.hashCode() and 0x7FFF)
 
-    private fun upcomingNotificationId(eventId: String): Int = 70_000 + (eventId.hashCode() and 0x7FFF)
+    internal fun upcomingNotificationId(eventId: String): Int = 70_000 + (eventId.hashCode() and 0x7FFF)
 
     private fun formatTypeLabel(type: EventType): String =
         if (type.emoji.isNotBlank()) "${type.emoji} ${type.name}" else type.name

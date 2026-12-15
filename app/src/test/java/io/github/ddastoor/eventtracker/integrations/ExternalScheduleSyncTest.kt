@@ -612,6 +612,90 @@ class FutureEventAlertReceiverTest {
     }
 
     @Test
+    fun `showUpcomingEventAlert posts Done, Snooze 1h, and Postpone activity deep-link action`() {
+        val app = org.robolectric.RuntimeEnvironment.getApplication() as FutureAlertTestApp
+        org.robolectric.Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+        val dentist = io.github.ddastoor.eventtracker.data.EventType("dentist", "Dentist", 0xFF7B4FC9, "🦷", true, 100)
+        val event = Event(
+            id = "e_alert_postpone",
+            timestamp = io.github.ddastoor.eventtracker.data.nowEpochSeconds(),
+            typeId = "dentist",
+            note = "Semi-annual checkup",
+        )
+
+        io.github.ddastoor.eventtracker.reminders.ReminderNotifications.showUpcomingEventAlert(app, dentist, event)
+
+        val nm = app.getSystemService(android.app.NotificationManager::class.java)
+        val expectedNotifId = io.github.ddastoor.eventtracker.reminders.ReminderNotifications.upcomingNotificationId(event.id)
+        val notification = org.robolectric.Shadows.shadowOf(nm).getNotification(expectedNotifId)
+        assertNotNull("Expected upcoming alert notification to be posted", notification)
+        assertEquals(io.github.ddastoor.eventtracker.reminders.ReminderNotifications.CHANNEL_UPCOMING, notification!!.channelId)
+
+        val actions = notification.actions
+        assertEquals(listOf("Done", "Snooze 1h", "Postpone"), actions.map { it.title.toString() })
+
+        // Body tap opens MainActivity via eventtracker://event (view mode) directly (no trampoline)
+        val openShadow = org.robolectric.Shadows.shadowOf(notification.contentIntent)
+        assertTrue("Notification content intent must be an Activity PendingIntent", openShadow.isActivity)
+        val openIntent = openShadow.savedIntent
+        assertEquals(io.github.ddastoor.eventtracker.MainActivity::class.java.name, openIntent.component?.className)
+        assertEquals(android.content.Intent.ACTION_VIEW, openIntent.action)
+        assertEquals(EventDeepLink(event.id, openEditor = false), DeepLinkParser.parseEvent(openIntent.data))
+        assertEquals(
+            expectedNotifId,
+            openIntent.getIntExtra(io.github.ddastoor.eventtracker.reminders.FutureEventAlertReceiver.EXTRA_NOTIFICATION_ID, -1),
+        )
+
+        // "Done" and "Snooze 1h" remain background BroadcastReceiver actions
+        val doneShadow = org.robolectric.Shadows.shadowOf(actions[0].actionIntent)
+        assertTrue(doneShadow.isBroadcast)
+        assertEquals(
+            io.github.ddastoor.eventtracker.reminders.FutureEventAlertReceiver.ACTION_DISMISS_FUTURE_ALERT,
+            doneShadow.savedIntent.action,
+        )
+        assertEquals(
+            expectedNotifId,
+            doneShadow.savedIntent.getIntExtra(
+                io.github.ddastoor.eventtracker.reminders.FutureEventAlertReceiver.EXTRA_NOTIFICATION_ID,
+                -1,
+            ),
+        )
+
+        val snoozeShadow = org.robolectric.Shadows.shadowOf(actions[1].actionIntent)
+        assertTrue(snoozeShadow.isBroadcast)
+        assertEquals(
+            io.github.ddastoor.eventtracker.reminders.FutureEventAlertReceiver.ACTION_POSTPONE_FUTURE_EVENT,
+            snoozeShadow.savedIntent.action,
+        )
+        assertEquals(
+            event.id,
+            snoozeShadow.savedIntent.getStringExtra(io.github.ddastoor.eventtracker.reminders.FutureEventAlertReceiver.EXTRA_EVENT_ID),
+        )
+        assertEquals(
+            io.github.ddastoor.eventtracker.reminders.FutureEventAlertReceiver.DELAY_ONE_HOUR_SECONDS,
+            snoozeShadow.savedIntent.getLongExtra(
+                io.github.ddastoor.eventtracker.reminders.FutureEventAlertReceiver.EXTRA_DELAY_SECONDS,
+                -1L,
+            ),
+        )
+
+        // "Postpone" directly launches MainActivity via eventtracker://event?id=...&edit=true
+        val postponeShadow = org.robolectric.Shadows.shadowOf(actions[2].actionIntent)
+        assertTrue("Postpone action must use PendingIntent.getActivity (Android 12+ trampoline compliant)", postponeShadow.isActivity)
+        val postponeIntent = postponeShadow.savedIntent
+        assertEquals(io.github.ddastoor.eventtracker.MainActivity::class.java.name, postponeIntent.component?.className)
+        assertEquals(android.content.Intent.ACTION_VIEW, postponeIntent.action)
+        assertEquals(EventDeepLink(event.id, openEditor = true), DeepLinkParser.parseEvent(postponeIntent.data))
+        assertEquals(
+            expectedNotifId,
+            postponeIntent.getIntExtra(
+                io.github.ddastoor.eventtracker.reminders.FutureEventAlertReceiver.EXTRA_NOTIFICATION_ID,
+                -1,
+            ),
+        )
+    }
+
+    @Test
     fun `BootCompletedReceiver upgrades alarms on ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED`() {
         val app = org.robolectric.RuntimeEnvironment.getApplication() as FutureAlertTestApp
         val repo = app.container.repository
