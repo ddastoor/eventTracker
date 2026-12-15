@@ -40,14 +40,12 @@ import androidx.compose.material.icons.outlined.DocumentScanner
 import androidx.compose.material.icons.outlined.Event as CalendarEventIcon
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.StarBorder
-import androidx.compose.material.icons.outlined.TaskAlt
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -155,8 +153,7 @@ fun EventEditor(
     allEvents: List<Event> = emptyList(),
     onAddToCalendar: ((Event, EventType) -> Unit)? = null,
     calendarSyncEnabled: Boolean = false,
-    tasksSyncEnabled: Boolean = false,
-    onSaveWithExternalSync: ((Event, EventType?, Boolean, Boolean) -> Unit)? = null,
+    onSaveWithExternalSync: ((Event, EventType?, Boolean) -> Unit)? = null,
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -164,10 +161,8 @@ fun EventEditor(
     var dateTime by remember(initial) { mutableStateOf(Fmt.local(initial.timestamp)) }
     val timestamp = Fmt.toEpoch(dateTime)
     val isFuture = CalendarHelper.isFutureEvent(timestamp)
-    val hasExistingLink = initial.calendarEventId != null || initial.googleTaskId != null
-    val showExternalSyncCard = isFuture || hasExistingLink
+    val showExternalSyncCard = isFuture || initial.calendarEventId != null
     var addToCalendar by remember(initial) { mutableStateOf(initial.calendarEventId != null && calendarSyncEnabled) }
-    var addToTasks by remember(initial) { mutableStateOf(initial.googleTaskId != null) }
     var note by remember(initial) { mutableStateOf(initial.note) }
     var lastAutoTemplate by remember(initial) { mutableStateOf("") }
     var valueText by remember(initial) {
@@ -203,9 +198,8 @@ fun EventEditor(
     }
 
     LaunchedEffect(initial, isFuture) {
-        if (!isFuture) {
-            if (initial.calendarEventId == null && addToCalendar) addToCalendar = false
-            if (initial.googleTaskId == null && addToTasks) addToTasks = false
+        if (!isFuture && initial.calendarEventId == null && addToCalendar) {
+            addToCalendar = false
         }
     }
 
@@ -323,9 +317,8 @@ fun EventEditor(
                                 )
                                 val selectedType = types.firstOrNull { it.id == savedEvent.typeId }
                                 val shouldSyncCalendar = (isFuture || initial.calendarEventId != null) && addToCalendar
-                                val shouldSyncTasks = (isFuture || initial.googleTaskId != null) && addToTasks
                                 if (onSaveWithExternalSync != null) {
-                                    onSaveWithExternalSync(savedEvent, selectedType, shouldSyncCalendar, shouldSyncTasks)
+                                    onSaveWithExternalSync(savedEvent, selectedType, shouldSyncCalendar)
                                 } else {
                                     onSave(savedEvent)
                                     if (shouldSyncCalendar && selectedType != null) {
@@ -461,92 +454,46 @@ fun EventEditor(
                                 "Opens Google Calendar (Event or Task) · auto-links for 2-way sync"
                             else -> "Open Google Calendar after saving"
                         }
-                        val tasksSubtitle = when {
-                            tasksSyncEnabled || initial.googleTaskId != null ->
-                                "Google API sets date only (no Tasks alert) · app alerts on time"
-                            else -> "Enable Google Tasks sync in Settings"
-                        }
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             tonalElevation = 1.dp,
                             color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Column(Modifier.fillMaxWidth()) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .toggleable(
-                                            value = addToCalendar,
-                                            role = Role.Switch,
-                                            onValueChange = { addToCalendar = it },
-                                        )
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.CalendarEventIcon,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                        modifier = Modifier.size(22.dp),
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .toggleable(
+                                        value = addToCalendar,
+                                        role = Role.Switch,
+                                        onValueChange = { addToCalendar = it },
                                     )
-                                    Column(Modifier.weight(1f)) {
-                                        Text(
-                                            text = "Also add to Calendar",
-                                            style = MaterialTheme.typography.titleSmall,
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                        )
-                                        Text(
-                                            text = calendarSubtitle,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    Switch(
-                                        checked = addToCalendar,
-                                        onCheckedChange = null,
-                                    )
-                                }
-                                HorizontalDivider(
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.14f),
-                                    modifier = Modifier.padding(horizontal = 12.dp),
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.CalendarEventIcon,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.size(22.dp),
                                 )
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .toggleable(
-                                            value = addToTasks,
-                                            role = Role.Switch,
-                                            onValueChange = { addToTasks = it },
-                                        )
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.TaskAlt,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                        modifier = Modifier.size(22.dp),
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Also add to Calendar",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
                                     )
-                                    Column(Modifier.weight(1f)) {
-                                        Text(
-                                            text = "Also add to Google Tasks",
-                                            style = MaterialTheme.typography.titleSmall,
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                        )
-                                        Text(
-                                            text = tasksSubtitle,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    Switch(
-                                        checked = addToTasks,
-                                        onCheckedChange = null,
+                                    Text(
+                                        text = calendarSubtitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
+                                Switch(
+                                    checked = addToCalendar,
+                                    onCheckedChange = null,
+                                )
                             }
                         }
                     }

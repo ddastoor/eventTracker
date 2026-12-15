@@ -101,7 +101,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         event: Event,
         type: EventType?,
         syncCalendar: Boolean,
-        syncTasks: Boolean,
+        syncTasks: Boolean = false,
     ): ExternalSyncOutcome = container.scope.async {
         container.saveEventWithExternalSync(event, type, syncCalendar, syncTasks)
     }.await()

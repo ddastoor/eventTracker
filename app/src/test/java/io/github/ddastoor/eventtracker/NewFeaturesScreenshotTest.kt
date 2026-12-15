@@ -605,7 +605,6 @@ class TwoWaySyncScreenshotTest {
                     onDelete = {},
                     allEvents = snap.events,
                     calendarSyncEnabled = true,
-                    tasksSyncEnabled = true,
                 )
             }
         }
@@ -655,7 +654,6 @@ class TwoWaySyncScreenshotTest {
                     onDelete = {},
                     allEvents = snap.events,
                     calendarSyncEnabled = true,
-                    tasksSyncEnabled = true,
                 )
             }
         }
@@ -702,7 +700,6 @@ class NarrowTwoWaySyncScreenshotTest {
                         onDelete = {},
                         allEvents = snap.events,
                         calendarSyncEnabled = true,
-                        tasksSyncEnabled = true,
                     )
                 }
             }
@@ -740,7 +737,6 @@ class NarrowTwoWaySyncScreenshotTest {
                         onDelete = {},
                         allEvents = snap.events,
                         calendarSyncEnabled = true,
-                        tasksSyncEnabled = true,
                     )
                 }
             }
