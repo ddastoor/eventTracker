@@ -429,7 +429,10 @@ private fun UpcomingRow(
             trailingContent = onOpenCalendar?.let { action ->
                 {
                     IconButton(onClick = action) {
-                        Icon(Icons.Outlined.CalendarEventIcon, "Add to Google Calendar")
+                        Icon(
+                            Icons.Outlined.CalendarEventIcon,
+                            if (e.calendarEventId != null) "Open in Google Calendar" else "Add to Google Calendar",
+                        )
                     }
                 }
             },

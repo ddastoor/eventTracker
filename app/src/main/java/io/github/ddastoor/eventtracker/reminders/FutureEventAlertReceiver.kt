@@ -40,7 +40,8 @@ class FutureEventAlertReceiver : BroadcastReceiver() {
                 val snapshot = container.repository.snapshot.value
                 val existing = snapshot.events.firstOrNull { it.id == eventId } ?: return
                 val type = snapshot.type(existing.typeId)
-                val postponed = existing.copy(timestamp = existing.timestamp + delaySeconds)
+                val baseTimestamp = maxOf(existing.timestamp, nowEpochSeconds())
+                val postponed = existing.copy(timestamp = baseTimestamp + delaySeconds)
 
                 if (notificationId >= 0) ReminderNotifications.cancel(context, notificationId)
                 val message = when (delaySeconds) {
@@ -59,7 +60,6 @@ class FutureEventAlertReceiver : BroadcastReceiver() {
                             syncCalendar = postponed.calendarEventId != null,
                             syncTasks = postponed.googleTaskId != null,
                         )
-                        FutureEventAlertScheduler.syncAll(context, container.repository.snapshot.value)
                     } finally {
                         pendingResult?.finish()
                     }
@@ -68,10 +68,6 @@ class FutureEventAlertReceiver : BroadcastReceiver() {
 
             ACTION_DISMISS_FUTURE_ALERT -> {
                 if (notificationId >= 0) ReminderNotifications.cancel(context, notificationId)
-            }
-
-            Intent.ACTION_BOOT_COMPLETED -> {
-                FutureEventAlertScheduler.syncAll(context, container.repository.snapshot.value)
             }
         }
     }

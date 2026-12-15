@@ -228,4 +228,42 @@ class ShareAndCalendarTest {
         assertEquals(futureTime * 1000L, googleLaunched.getLongExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, -1L))
         assertEquals((futureTime + 3600L) * 1000L, googleLaunched.getLongExtra(CalendarContract.EXTRA_EVENT_END_TIME, -1L))
     }
+
+    @Test
+    fun `CalendarHelper buildViewEventIntent and openViewEvent open linked event URI with begin and end extras`() {
+        val startEpoch = now + 2 * day
+        val defaultIntent = CalendarHelper.buildViewEventIntent(
+            calendarEventId = 4242L,
+            startEpochSeconds = startEpoch,
+        )
+        assertEquals(Intent.ACTION_VIEW, defaultIntent.action)
+        assertEquals(
+            android.content.ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, 4242L),
+            defaultIntent.data,
+        )
+        assertEquals(startEpoch * 1000L, defaultIntent.getLongExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, -1L))
+        assertEquals((startEpoch + 3600L) * 1000L, defaultIntent.getLongExtra(CalendarContract.EXTRA_EVENT_END_TIME, -1L))
+
+        val customEndIntent = CalendarHelper.buildViewEventIntent(
+            calendarEventId = 4242L,
+            startEpochSeconds = startEpoch,
+            endEpochSeconds = startEpoch + 1800L,
+        )
+        assertEquals((startEpoch + 1800L) * 1000L, customEndIntent.getLongExtra(CalendarContract.EXTRA_EVENT_END_TIME, -1L))
+
+        val app = org.robolectric.RuntimeEnvironment.getApplication()
+        val shadowApp = org.robolectric.Shadows.shadowOf(app)
+        while (shadowApp.nextStartedActivity != null) { /* drain */ }
+
+        assertTrue(CalendarHelper.openViewEvent(app, 4242L, startEpoch))
+        val launched = shadowApp.nextStartedActivity
+        assertNotNull(launched)
+        assertEquals(Intent.ACTION_VIEW, launched!!.action)
+        assertEquals(
+            android.content.ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, 4242L),
+            launched.data,
+        )
+        assertEquals(startEpoch * 1000L, launched.getLongExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, -1L))
+        assertEquals((startEpoch + 3600L) * 1000L, launched.getLongExtra(CalendarContract.EXTRA_EVENT_END_TIME, -1L))
+    }
 }

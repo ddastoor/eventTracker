@@ -39,6 +39,6 @@ class MainActivity : ComponentActivity() {
         // Pull changes made elsewhere (Google Sheets, Calendar, Tasks) whenever the app is opened.
         val container = (application as EventTrackerApp).container
         container.repository.requestSync()
-        container.requestExternalSchedulePull()
+        container.onAppForeground()
     }
 }
